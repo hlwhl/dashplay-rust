@@ -55,6 +55,20 @@ html, body, #stage {
   justify-content: space-between;
   pointer-events: none;
   z-index: 20;
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 0.25s ease, visibility 0.25s ease;
+}
+
+#hud.hud-hidden {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+#hud.hud-hidden .pill,
+#hud.hud-hidden .actions {
+  pointer-events: none;
 }
 
 .pill {

@@ -1,6 +1,7 @@
 (() => {
   const canvas = document.getElementById("carplay-canvas");
   const ctx = canvas.getContext("2d");
+  const hud = document.getElementById("hud");
   const statusPill = document.getElementById("status-pill");
   const overlay = document.getElementById("overlay");
   const overlayMsg = document.getElementById("overlay-msg");
@@ -29,9 +30,44 @@
   let hasVideoFrame = false;
   let lastConfigKey = null;
   let lastKeyframeAskMs = 0;
+  let hudHideTimer = null;
+  let fpsFrameCount = 0;
+  let fpsWindowStart = performance.now();
+  let currentFps = 0;
+
+  const isTeslaBrowser = /Tesla/i.test(navigator.userAgent || "");
+
+  function clearHudTimer() {
+    if (hudHideTimer) {
+      clearTimeout(hudHideTimer);
+      hudHideTimer = null;
+    }
+  }
+
+  function showHud() {
+    hud.classList.remove("hud-hidden");
+  }
+
+  function hideHud() {
+    clearHudTimer();
+    hud.classList.add("hud-hidden");
+  }
+
+  function scheduleHudAutoHide(delayMs = 2000) {
+    clearHudTimer();
+    showHud();
+    hudHideTimer = setTimeout(() => {
+      hudHideTimer = null;
+      if (hasVideoFrame && overlay.classList.contains("hidden")) {
+        hud.classList.add("hud-hidden");
+      }
+    }, delayMs);
+  }
 
   function setOverlayVisible(visible) {
     if (visible) {
+      clearHudTimer();
+      showHud();
       overlay.classList.remove("hidden");
       btnBt.textContent = hasVideoFrame ? "返回画面" : "收起设置";
       refreshStatus();
@@ -40,6 +76,14 @@
     } else {
       overlay.classList.add("hidden");
       btnBt.textContent = "设置 / 证书";
+      if (hasVideoFrame) {
+        if (window.__userClosedSettings) {
+          window.__userClosedSettings = false;
+          hideHud();
+        } else {
+          scheduleHudAutoHide(2000);
+        }
+      }
     }
   }
 
@@ -71,10 +115,20 @@
   }
 
   function updateFullscreenButton() {
+    if (!isTeslaBrowser) {
+      if (document.fullscreenEnabled) {
+        btnFullscreen.textContent = document.fullscreenElement ? "退出全屏" : "网页全屏";
+        btnFullscreen.classList.remove("hidden");
+      } else {
+        btnFullscreen.classList.add("hidden");
+      }
+      return;
+    }
     if (!fullscreenStrategy || fullscreenStrategy.mode === "disabled") {
       btnFullscreen.classList.add("hidden");
       return;
     }
+    btnFullscreen.textContent = "特斯拉全屏";
     if (isAlreadyBorderless()) {
       btnFullscreen.classList.add("hidden");
     } else {
@@ -122,12 +176,25 @@
     const codec = isH265 ? "hev1.1.6.L93.B0" : avcCodecFromDescription(descriptionBytes);
     decoder = new VideoDecoder({
       output(frame) {
+        const isFirstFrame = !hasVideoFrame;
         hasVideoFrame = true;
         idleHint.classList.add("hidden");
-        if (!overlay.classList.contains("hidden") && !window.__userOpenedSettings) {
-          setOverlayVisible(false);
+        if (isFirstFrame) {
+          if (!overlay.classList.contains("hidden") && !window.__userOpenedSettings) {
+            setOverlayVisible(false);
+          } else if (overlay.classList.contains("hidden")) {
+            scheduleHudAutoHide(2000);
+          }
         }
-        statusPill.textContent = `CarPlay 运行中 (${frame.displayWidth}×${frame.displayHeight})`;
+        fpsFrameCount++;
+        const now = performance.now();
+        if (now - fpsWindowStart >= 1000) {
+          currentFps = Math.round((fpsFrameCount * 1000) / (now - fpsWindowStart));
+          fpsFrameCount = 0;
+          fpsWindowStart = now;
+        }
+        const fpsSuffix = currentFps > 0 ? ` · ${currentFps}fps` : "";
+        statusPill.textContent = `CarPlay 运行中 (${frame.displayWidth}×${frame.displayHeight}${fpsSuffix})`;
         if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
           canvas.width = frame.displayWidth;
           canvas.height = frame.displayHeight;
@@ -217,6 +284,9 @@
     };
 
     ws.onclose = () => {
+      hasVideoFrame = false;
+      clearHudTimer();
+      showHud();
       statusPill.textContent = "连接已断开，正在重连...";
       setTimeout(connectWs, 1500);
     };
@@ -345,6 +415,14 @@
   });
 
   btnFullscreen.addEventListener("click", async () => {
+    if (!isTeslaBrowser) {
+      if (document.fullscreenElement) {
+        document.exitFullscreen().catch(() => {});
+      } else if (document.documentElement.requestFullscreen) {
+        document.documentElement.requestFullscreen().catch(() => {});
+      }
+      return;
+    }
     if (!fullscreenStrategy) return;
     if (fullscreenStrategy.mode === "native_api") {
       if (document.documentElement.requestFullscreen) {
@@ -372,9 +450,12 @@
     }
   });
 
+  document.addEventListener("fullscreenchange", updateFullscreenButton);
+
   btnBt.addEventListener("click", () => {
     const willOpen = overlay.classList.contains("hidden");
     window.__userOpenedSettings = willOpen;
+    if (!willOpen) window.__userClosedSettings = true;
     setOverlayVisible(willOpen);
   });
 
