@@ -1,3 +1,4 @@
+use acme_dns::{configure_openwrt_dns_mapping, CertStatus, DuckDnsConfig};
 use airplay_cp::bonjour::BonjourResponder;
 use airplay_cp::info_plist::AirPlayServerConfig;
 use airplay_cp::pairing::{AirPlayIdentity, PairingStore};
@@ -19,7 +20,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 use tracing::{error, info, warn};
 use vehicle_profiles::{GenericBrowserProfile, TeslaConfig, TeslaFullscreenPreset, TeslaProfile};
-use web_stream::tls::{load_or_generate_tls_acceptor, serve_https};
+use web_stream::tls::{load_or_generate_tls, serve_https};
 use web_stream::{build_router, GatewayState};
 
 #[derive(Debug, Parser)]
@@ -57,7 +58,11 @@ struct Cli {
     #[arg(long, default_value_t = 7000)]
     airplay_port: u16,
 
-    /// Persistent state directory (identity, pairings, certs, bdaddr)
+    /// Non-invasive CGNAT virtual IP mapped to Tesla browser (avoids modifying primary 192.168 LAN!)
+    #[arg(long, default_value = "100.96.0.2")]
+    tesla_vip: String,
+
+    /// Persistent state directory (identity, pairings, certs, bdaddr, duckdns)
     #[arg(long, default_value = "/opt/dashplay-rust/state")]
     state_dir: PathBuf,
 
@@ -80,6 +85,7 @@ struct ServerSection {
     bind_addr: Option<String>,
     https_bind_addr: Option<String>,
     airplay_port: Option<u16>,
+    tesla_vip: Option<String>,
     custom_domain: Option<String>,
     session_hold_secs: Option<u64>,
     state_dir: Option<PathBuf>,
@@ -138,7 +144,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,dashplay_rust=debug,airplay_cp=debug,iap2_bt=debug,web_stream=debug".into()),
+                .unwrap_or_else(|_| "info,dashplay_rust=debug,airplay_cp=debug,iap2_bt=debug,acme_dns=debug,web_stream=debug".into()),
         )
         .init();
 
@@ -176,6 +182,12 @@ async fn main() -> Result<()> {
         .as_ref()
         .and_then(|s| s.airplay_port)
         .unwrap_or(cli.airplay_port);
+
+    let tesla_vip = file_cfg
+        .server
+        .as_ref()
+        .and_then(|s| s.tesla_vip.clone())
+        .unwrap_or(cli.tesla_vip);
 
     let session_hold_secs = file_cfg
         .server
@@ -257,7 +269,6 @@ async fn main() -> Result<()> {
         _ => Arc::new(DevHostBoard),
     };
 
-    // Bring up F50 private BlueZ natively if running on ZTE F50
     let mut _f50_bt_handle = None;
     let mut active_bt_mac = "02:50:74:FC:77:01".to_string();
     if board_kind == "zte_f50" && manage_f50_bt {
@@ -302,7 +313,6 @@ async fn main() -> Result<()> {
         }
     };
 
-    // Persistent AirPlay Ed25519 identity & paired iPhone store
     let airplay_identity = AirPlayIdentity::load_or_create(&state_dir.join("identity.json"));
     let pairings = PairingStore::load_or_create(state_dir.join("pairings.json"));
 
@@ -319,7 +329,7 @@ async fn main() -> Result<()> {
         .as_ref()
         .and_then(|w| w.announce_ip.as_deref())
         .and_then(|s| s.parse().ok())
-        .unwrap_or(Ipv4Addr::new(100, 96, 0, 1));
+        .unwrap_or(Ipv4Addr::new(192, 168, 77, 1));
 
     let wifi_ssid = file_cfg
         .wifi
@@ -355,7 +365,6 @@ async fn main() -> Result<()> {
     let (airplay_event_tx, mut airplay_event_rx) = broadcast::channel(32);
     let (airplay_cmd_tx, _) = broadcast::channel(128);
 
-    // Start mDNS _airplay._tcp responder
     let _bonjour = match BonjourResponder::start(
         airplay_cfg.clone(),
         airplay_identity.clone(),
@@ -369,7 +378,6 @@ async fn main() -> Result<()> {
         }
     };
 
-    // Start AirPlay TCP :7000 RTSP server
     let airplay_rt = Arc::new(AirPlayRuntime {
         config: Arc::new(AsyncMutex::new(airplay_cfg)),
         identity: airplay_identity,
@@ -386,21 +394,35 @@ async fn main() -> Result<()> {
         }
     });
 
-    // TLS cert for HTTPS :18443 WebCodecs Secure Context
+    // Restore DuckDNS DNS mapping on boot if previously configured
+    if let Some(dcfg) = DuckDnsConfig::load(&state_dir.join("duckdns.json")) {
+        if let Ok((_, fqdn)) = dcfg.normalized() {
+            configure_openwrt_dns_mapping(&fqdn, &tesla_vip);
+        }
+    }
+
     let extra_sans: Vec<String> = file_cfg
         .server
         .as_ref()
         .and_then(|s| s.custom_domain.clone())
         .into_iter()
         .collect();
-    let (tls_acceptor, ca_cert_pem) =
-        load_or_generate_tls_acceptor(&state_dir.join("certs"), &extra_sans)?;
+    let cert_dir = state_dir.join("certs");
+    let (hot_tls, ca_cert_pem) = load_or_generate_tls(&cert_dir, &extra_sans)?;
+    let initial_cert_status: CertStatus = std::fs::read_to_string(cert_dir.join("cert_status.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(CertStatus::SelfSigned);
 
     let state = Arc::new(GatewayState {
         version: env!("CARGO_PKG_VERSION").to_string(),
+        state_dir,
+        tesla_vip: tesla_vip.clone(),
         vehicle: vehicle.clone(),
         board: board.clone(),
         mfi,
+        hot_tls: hot_tls.clone(),
+        cert_status: Mutex::new(initial_cert_status),
         session: Mutex::new(SessionCoordinator::new(Duration::from_secs(
             session_hold_secs,
         ))),
@@ -410,13 +432,12 @@ async fn main() -> Result<()> {
         }),
         last_viewport: Mutex::new(None),
         last_codec_config: Mutex::new(None),
-        ca_cert_pem,
+        ca_cert_pem: Mutex::new(ca_cert_pem),
         wifi_info: Mutex::new(wifi_info),
         video_tx,
         airplay_cmd_tx,
     });
 
-    // Wire AirPlay session lifecycle events into SessionCoordinator
     let ev_state = state.clone();
     tokio::spawn(async move {
         while let Ok(ev) = airplay_event_rx.recv().await {
@@ -435,7 +456,6 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Background supervisor loop: session hold expiry + F50 CPU thermal polling
     let sup_state = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3));
@@ -456,20 +476,19 @@ async fn main() -> Result<()> {
 
     let app = build_router(state);
 
-    // Spawn HTTPS/WSS gateway (:18443)
     let https_app = app.clone();
     tokio::spawn(async move {
-        if let Err(err) = serve_https(https_bind_addr, tls_acceptor, https_app).await {
+        if let Err(err) = serve_https(https_bind_addr, hot_tls, https_app).await {
             error!(%err, "HTTPS gateway stopped");
         }
     });
 
-    // Serve HTTP settings/diagnostics gateway (:18080)
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     info!(
         http = %bind_addr,
         https = %https_bind_addr,
         airplay_port,
+        %tesla_vip,
         vehicle = vehicle.id(),
         board = board.board_id(),
         "dashplay-rust fully started"

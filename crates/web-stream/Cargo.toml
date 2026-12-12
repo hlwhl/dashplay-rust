@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+acme-dns = { path = "../acme-dns" }
 airplay-cp = { path = "../airplay-cp" }
 anyhow.workspace = true
 axum.workspace = true

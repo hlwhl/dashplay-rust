@@ -12,6 +12,11 @@
   const btnNight = document.getElementById("btn-night");
   const btInfo = document.getElementById("bt-info");
   const btList = document.getElementById("bt-list");
+  const tlsStatus = document.getElementById("tls-status");
+  const tlsLinkWrap = document.getElementById("tls-link-wrap");
+  const duckSubInput = document.getElementById("duck-sub");
+  const duckTokenInput = document.getElementById("duck-token");
+  const btnDuckIssue = document.getElementById("btn-duck-issue");
 
   let ws = null;
   let decoder = null;
@@ -61,7 +66,7 @@
 
   function configureDecoder(isH265, descriptionBytes) {
     if (!("VideoDecoder" in window)) {
-      overlayMsg.textContent = "当前页面不是安全上下文（请使用 HTTPS :18443）或浏览器不支持 WebCodecs";
+      overlayMsg.textContent = "当前页面不是安全上下文（请使用 HTTPS 域名或 :18443）或浏览器不支持 WebCodecs";
       return null;
     }
     if (decoder) {
@@ -172,6 +177,34 @@
     }
   }
 
+  async function refreshTls() {
+    try {
+      const res = await fetch("/api/tls/status", { cache: "no-store" });
+      const data = await res.json();
+      if (data.configured_subdomain && !duckSubInput.value) {
+        duckSubInput.value = data.configured_subdomain;
+      }
+      const st = data.cert_status || { state: "self_signed" };
+      if (st.state === "self_signed") {
+        tlsStatus.textContent = `当前使用自签证书 | 特斯拉无侵入副 IP: ${data.tesla_vip}:443`;
+        tlsLinkWrap.textContent = "";
+      } else if (st.state === "issuing") {
+        tlsStatus.textContent = `正在申请 ${st.domain}: ${st.step}`;
+        btnDuckIssue.disabled = true;
+      } else if (st.state === "issued") {
+        const dt = new Date((st.issued_at_epoch || 0) * 1000).toLocaleString();
+        tlsStatus.textContent = `Let's Encrypt 正式证书已生效 (${st.domain}, 签发于 ${dt}) -> 本地解析至 ${data.tesla_vip}:443`;
+        tlsLinkWrap.innerHTML = `特斯拉访问地址：<a href="https://${st.domain}/" target="_blank">https://${st.domain}/</a>`;
+        btnDuckIssue.disabled = false;
+      } else if (st.state === "failed") {
+        tlsStatus.textContent = `证书申请失败 (${st.domain}): ${st.reason}`;
+        btnDuckIssue.disabled = false;
+      }
+    } catch (_) {
+      tlsStatus.textContent = "无法读取证书状态";
+    }
+  }
+
   async function refreshBluetooth() {
     try {
       const res = await fetch("/api/bluetooth/status", { cache: "no-store" });
@@ -211,6 +244,30 @@
     }
   }
 
+  btnDuckIssue.addEventListener("click", async () => {
+    const subdomain = duckSubInput.value.trim();
+    const token = duckTokenInput.value.trim();
+    if (!subdomain || !token) {
+      tlsStatus.textContent = "请填写 DuckDNS 子域名和 Token";
+      return;
+    }
+    btnDuckIssue.disabled = true;
+    tlsStatus.textContent = "正在提交申请...";
+    try {
+      const res = await fetch("/api/tls/duckdns", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ subdomain, token, staging: false }),
+      });
+      const r = await res.json();
+      tlsStatus.textContent = r.message;
+      if (!r.ok) btnDuckIssue.disabled = false;
+    } catch (e) {
+      tlsStatus.textContent = `请求失败: ${e}`;
+      btnDuckIssue.disabled = false;
+    }
+  });
+
   btnFullscreen.addEventListener("click", async () => {
     if (!fullscreenStrategy) return;
     if (fullscreenStrategy.mode === "native_api") {
@@ -243,6 +300,7 @@
     overlay.classList.toggle("hidden");
     refreshStatus();
     refreshBluetooth();
+    refreshTls();
   });
 
   btnScan.addEventListener("click", async () => {
@@ -291,8 +349,12 @@
   connectWs();
   refreshStatus();
   refreshBluetooth();
+  refreshTls();
   setInterval(refreshStatus, 5000);
   setInterval(() => {
-    if (!overlay.classList.contains("hidden")) refreshBluetooth();
-  }, 5000);
+    if (!overlay.classList.contains("hidden")) {
+      refreshBluetooth();
+      refreshTls();
+    }
+  }, 3000);
 })();

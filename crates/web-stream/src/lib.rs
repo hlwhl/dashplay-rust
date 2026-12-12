@@ -1,5 +1,6 @@
 pub mod tls;
 
+use acme_dns::{configure_openwrt_dns_mapping, issue_duckdns_cert, CertStatus, DuckDnsConfig};
 use airplay_cp::hid::TouchEvent;
 use airplay_cp::screen_stream::VideoBroadcast;
 use airplay_cp::server::AirPlayControlCommand;
@@ -18,29 +19,34 @@ use futures_util::{SinkExt, StreamExt};
 use iap2_bt::bluez::{self, BluetoothAdapterStatus};
 use iap2_bt::wireless::WirelessCarPlayInfo;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tls::HotReloadTls;
 use tokio::sync::broadcast;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
 const STYLE_CSS: &str = include_str!("../web/style.css");
 
-/// Shared runtime state passed into both HTTP (:18080) and HTTPS (:18443) axum servers.
+/// Shared runtime state passed into both HTTP (:18080) and HTTPS (:18443 / VIP :443) axum servers.
 pub struct GatewayState {
     pub version: String,
+    pub state_dir: PathBuf,
+    pub tesla_vip: String,
     pub vehicle: Arc<dyn VehicleProfile>,
     pub board: Arc<dyn BoardHal>,
     pub mfi: Arc<dyn MfiProvider>,
+    pub hot_tls: HotReloadTls,
+    pub cert_status: Mutex<CertStatus>,
     pub session: Mutex<SessionCoordinator>,
     pub last_thermal: Mutex<ThermalStatus>,
     pub last_viewport: Mutex<Option<ViewportSize>>,
     pub last_codec_config: Mutex<Option<(VideoCodec, bytes::Bytes)>>,
-    pub ca_cert_pem: Vec<u8>,
+    pub ca_cert_pem: Mutex<Vec<u8>>,
     pub wifi_info: Mutex<WirelessCarPlayInfo>,
-    /// Zero-copy broadcast channel of codec configs & H.264/H.265 frames.
     pub video_tx: broadcast::Sender<VideoBroadcast>,
-    /// Upstream control signals wired straight into `airplay-cp` server.
     pub airplay_cmd_tx: broadcast::Sender<AirPlayControlCommand>,
 }
 
@@ -93,6 +99,13 @@ struct ApiResult {
     message: String,
 }
 
+#[derive(Debug, Serialize)]
+struct TlsStatusResponse {
+    cert_status: CertStatus,
+    tesla_vip: String,
+    configured_subdomain: Option<String>,
+}
+
 pub fn build_router(state: Arc<GatewayState>) -> Router {
     Router::new()
         .route("/", get(serve_index))
@@ -101,6 +114,8 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/status.json", get(serve_status))
         .route("/api/ca.crt", get(serve_ca_cert))
         .route("/api/fullscreen-url", get(serve_fullscreen_url))
+        .route("/api/tls/status", get(serve_tls_status))
+        .route("/api/tls/duckdns", post(serve_tls_duckdns))
         .route("/api/bluetooth/status", get(serve_bt_status))
         .route("/api/bluetooth/scan", post(serve_bt_scan))
         .route("/api/bluetooth/pair", post(serve_bt_pair))
@@ -140,6 +155,7 @@ async fn serve_css() -> impl IntoResponse {
 }
 
 async fn serve_ca_cert(State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
+    let pem = state.ca_cert_pem.lock().unwrap().clone();
     (
         StatusCode::OK,
         [
@@ -149,7 +165,7 @@ async fn serve_ca_cert(State(state): State<Arc<GatewayState>>) -> impl IntoRespo
                 "attachment; filename=\"dashplay-rust-ca.crt\"",
             ),
         ],
-        state.ca_cert_pem.clone(),
+        pem,
     )
 }
 
@@ -170,6 +186,106 @@ async fn serve_status(State(state): State<Arc<GatewayState>>) -> Json<SystemStat
         active_clients,
         thermal,
         fullscreen: state.vehicle.fullscreen_strategy(),
+    })
+}
+
+async fn serve_tls_status(State(state): State<Arc<GatewayState>>) -> Json<TlsStatusResponse> {
+    let cert_status = state.cert_status.lock().unwrap().clone();
+    let configured_subdomain =
+        DuckDnsConfig::load(&state.state_dir.join("duckdns.json")).map(|c| c.subdomain);
+    Json(TlsStatusResponse {
+        cert_status,
+        tesla_vip: state.tesla_vip.clone(),
+        configured_subdomain,
+    })
+}
+
+async fn serve_tls_duckdns(
+    State(state): State<Arc<GatewayState>>,
+    Json(cfg): Json<DuckDnsConfig>,
+) -> Json<ApiResult> {
+    let (_, fqdn) = match cfg.normalized() {
+        Ok(pair) => pair,
+        Err(e) => {
+            return Json(ApiResult {
+                ok: false,
+                message: e.to_string(),
+            })
+        }
+    };
+    if cfg.token.trim().is_empty() {
+        return Json(ApiResult {
+            ok: false,
+            message: "DuckDNS Token 不能为空".into(),
+        });
+    }
+    if let Err(e) = cfg.save(&state.state_dir.join("duckdns.json")) {
+        return Json(ApiResult {
+            ok: false,
+            message: format!("保存配置失败: {e}"),
+        });
+    }
+
+    // Immediately map DNS locally to VIP so user can test resolution right away
+    configure_openwrt_dns_mapping(&fqdn, &state.tesla_vip);
+
+    {
+        *state.cert_status.lock().unwrap() = CertStatus::Issuing {
+            domain: fqdn.clone(),
+            step: "正在启动 Let's Encrypt DNS-01 流程...".into(),
+        };
+    }
+
+    let bg = state.clone();
+    let fqdn_bg = fqdn.clone();
+    tokio::spawn(async move {
+        let state_dir = bg.state_dir.clone();
+        let res = issue_duckdns_cert(&cfg, &state_dir, |step| {
+            *bg.cert_status.lock().unwrap() = CertStatus::Issuing {
+                domain: fqdn_bg.clone(),
+                step: step.to_string(),
+            };
+        })
+        .await;
+
+        match res {
+            Ok((cert_pem, key_pem)) => {
+                match bg.hot_tls.reload_from_pem(&cert_pem, &key_pem) {
+                    Ok(_) => {
+                        *bg.ca_cert_pem.lock().unwrap() = cert_pem;
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        *bg.cert_status.lock().unwrap() = CertStatus::Issued {
+                            domain: fqdn_bg.clone(),
+                            issued_at_epoch: now,
+                        };
+                        configure_openwrt_dns_mapping(&fqdn_bg, &bg.tesla_vip);
+                        info!(domain = %fqdn_bg, "DuckDNS Let's Encrypt cert live and active");
+                    }
+                    Err(err) => {
+                        error!(%err, "failed to hot-reload newly issued TLS cert");
+                        *bg.cert_status.lock().unwrap() = CertStatus::Failed {
+                            domain: fqdn_bg,
+                            reason: format!("证书热加载失败: {err}"),
+                        };
+                    }
+                }
+            }
+            Err(err) => {
+                error!(%err, domain = %fqdn_bg, "DuckDNS ACME issuance failed");
+                *bg.cert_status.lock().unwrap() = CertStatus::Failed {
+                    domain: fqdn_bg,
+                    reason: err.to_string(),
+                };
+            }
+        }
+    });
+
+    Json(ApiResult {
+        ok: true,
+        message: format!("已开始为 {fqdn} 申请 Let's Encrypt 正式证书（约需 20–30 秒）"),
     })
 }
 
@@ -258,7 +374,6 @@ async fn ws_upgrade(
 }
 
 fn pack_codec_config(codec: VideoCodec, data: &[u8]) -> Vec<u8> {
-    // Wire header: bit7=1 indicates CodecConfig packet (avcC/hvcC), bit1=is_h265
     let mut pkt = Vec::with_capacity(1 + data.len());
     let mut flags: u8 = 0x80;
     if codec == VideoCodec::H265 {
@@ -293,7 +408,6 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
         let _ = ws_tx.send(Message::Text(text.into())).await;
     }
 
-    // Immediately push cached avcC/hvcC config if a stream is already active (critical for instant resume after Tesla fullscreen redirect!)
     let cached_cfg = state.last_codec_config.lock().unwrap().clone();
     if let Some((codec, data)) = cached_cfg {
         let _ = ws_tx
@@ -320,7 +434,6 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
                     if !lag_gate.accept(&frame) {
                         continue;
                     }
-                    // Wire header: bit7=0 (video frame), bit0=is_keyframe, bit1=is_h265 + 8-byte LE ts + Annex-B bytes
                     let mut packet = Vec::with_capacity(9 + frame.payload.len());
                     let mut flags: u8 = 0;
                     if frame.is_keyframe {

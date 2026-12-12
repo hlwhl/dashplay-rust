@@ -7,18 +7,64 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tower::Service;
 use tracing::{debug, info, warn};
 
+/// Thread-safe hot-reloadable TLS acceptor so ACME certificate issuance activates immediately
+/// without restarting `dashplay-rust` or dropping active Bluetooth/AirPlay state.
+#[derive(Clone)]
+pub struct HotReloadTls {
+    inner: Arc<RwLock<TlsAcceptor>>,
+}
+
+impl HotReloadTls {
+    pub fn from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<Self> {
+        let acceptor = build_acceptor(cert_pem, key_pem)?;
+        Ok(Self {
+            inner: Arc::new(RwLock::new(acceptor)),
+        })
+    }
+
+    pub fn reload_from_pem(&self, cert_pem: &[u8], key_pem: &[u8]) -> Result<()> {
+        let next = build_acceptor(cert_pem, key_pem)?;
+        *self.inner.write().unwrap() = next;
+        info!("TLS certificate hot-reloaded into live HTTPS/WSS gateway");
+        Ok(())
+    }
+
+    pub fn current(&self) -> TlsAcceptor {
+        self.inner.read().unwrap().clone()
+    }
+}
+
+fn build_acceptor(cert_pem: &[u8], key_pem: &[u8]) -> Result<TlsAcceptor> {
+    let certs: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut BufReader::new(cert_pem))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut BufReader::new(key_pem))?
+        .ok_or_else(|| anyhow::anyhow!("no private key found in PEM"))?;
+
+    #[allow(deprecated)]
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)?;
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+    Ok(TlsAcceptor::from(Arc::new(tls_cfg)))
+}
+
 /// Loads existing TLS cert/key from `cert_dir`, or generates a persistent self-signed CA + server cert
 /// (valid for `100.96.0.1`, `100.96.0.2`, `192.168.77.1`, `localhost`, `dashplay.lan`, and optional custom domain).
-pub fn load_or_generate_tls_acceptor(
+pub fn load_or_generate_tls(
     cert_dir: &Path,
     extra_sans: &[String],
-) -> Result<(TlsAcceptor, Vec<u8>)> {
+) -> Result<(HotReloadTls, Vec<u8>)> {
     std::fs::create_dir_all(cert_dir)?;
     let cert_path = cert_dir.join("server.crt");
     let key_path = cert_dir.join("server.key");
@@ -52,29 +98,14 @@ pub fn load_or_generate_tls_acceptor(
 
     let cert_pem = std::fs::read(&cert_path)?;
     let key_pem = std::fs::read(&key_path)?;
-
-    let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut BufReader::new(cert_pem.as_slice()))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-    let key: PrivateKeyDer<'static> =
-        rustls_pemfile::private_key(&mut BufReader::new(key_pem.as_slice()))?
-            .ok_or_else(|| anyhow::anyhow!("no private key found in {}", key_path.display()))?;
-
-    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_no_client_auth()
-    .with_single_cert(certs, key)?;
-    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-
-    Ok((TlsAcceptor::from(Arc::new(tls_cfg)), cert_pem))
+    let hot = HotReloadTls::from_pem(&cert_pem, &key_pem)?;
+    Ok((hot, cert_pem))
 }
 
-/// Serves an axum Router over HTTPS (HTTP/1.1 + WebSocket upgrades) using `tokio-rustls`.
+/// Serves an axum Router over HTTPS (HTTP/1.1 + WebSocket upgrades) using hot-reloadable `tokio-rustls`.
 pub async fn serve_https(
     bind_addr: SocketAddr,
-    acceptor: TlsAcceptor,
+    tls: HotReloadTls,
     app: Router,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind_addr).await?;
@@ -83,7 +114,7 @@ pub async fn serve_https(
     loop {
         let (tcp, peer) = listener.accept().await?;
         let _ = tcp.set_nodelay(true);
-        let acceptor = acceptor.clone();
+        let acceptor = tls.current();
         let app = app.clone();
 
         tokio::spawn(async move {
@@ -96,10 +127,11 @@ pub async fn serve_https(
             };
 
             let io = TokioIo::new(tls_stream);
-            let hyper_svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                let mut svc = app.clone();
-                async move { svc.call(req).await }
-            });
+            let hyper_svc =
+                hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let mut svc = app.clone();
+                    async move { svc.call(req).await }
+                });
 
             if let Err(err) = HyperBuilder::new(TokioExecutor::new())
                 .serve_connection_with_upgrades(io, hyper_svc)

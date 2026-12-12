@@ -15,7 +15,7 @@
       <div class="pill" id="status-pill">正在连接盒子...</div>
       <div class="actions">
         <button type="button" id="btn-fullscreen" class="btn hidden">特斯拉全屏</button>
-        <button type="button" id="btn-bt" class="btn secondary">蓝牙 / 设置</button>
+        <button type="button" id="btn-bt" class="btn secondary">设置 / 证书</button>
       </div>
     </div>
 
@@ -26,8 +26,8 @@
         <div id="overlay-meta" class="meta"></div>
         <div id="fullscreen-caveat" class="caveat hidden"></div>
 
-        <div id="bt-panel" class="bt-panel">
-          <div class="bt-header">
+        <div id="bt-panel" class="panel-section">
+          <div class="section-header">
             <strong>蓝牙配对与连接</strong>
             <div class="bt-btns">
               <button type="button" id="btn-scan" class="btn small">扫描附近 iPhone</button>
@@ -36,6 +36,21 @@
           </div>
           <div id="bt-info" class="meta">正在读取蓝牙状态...</div>
           <div id="bt-list" class="bt-list"></div>
+        </div>
+
+        <div id="tls-panel" class="panel-section">
+          <div class="section-header">
+            <strong>DuckDNS 正式 HTTPS 证书（无端口 / 无警告）</strong>
+          </div>
+          <div id="tls-status" class="meta">正在读取证书状态...</div>
+          <div class="form-row">
+            <input id="duck-sub" type="text" placeholder="DuckDNS 子域名 (如 mycar)" autocomplete="off" />
+            <input id="duck-token" type="password" placeholder="DuckDNS Token（仅存本机）" autocomplete="off" />
+          </div>
+          <div class="form-actions">
+            <button type="button" id="btn-duck-issue" class="btn small">保存并申请正式证书</button>
+            <span id="tls-link-wrap" class="meta"></span>
+          </div>
         </div>
       </div>
     </div>

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+acme-dns = { path = "../../crates/acme-dns" }
 airplay-cp = { path = "../../crates/airplay-cp" }
 anyhow.workspace = true
 axum.workspace = true
@@ -14,6 +15,7 @@ core-traits = { path = "../../crates/core-traits" }
 iap2-bt = { path = "../../crates/iap2-bt" }
 mfi-auth = { path = "../../crates/mfi-auth" }
 serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
