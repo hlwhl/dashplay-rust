@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, interactive-widget=overlays-content" />
+  <title>DashPlay Rust</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="stage">
+    <!-- Canvas must never be focusable to prevent Tesla virtual keyboard popups -->
+    <canvas id="carplay-canvas"></canvas>
+
+    <div id="hud">
+      <div class="pill" id="status-pill">正在连接盒子...</div>
+      <div class="actions">
+        <button type="button" id="btn-fullscreen" class="btn hidden">特斯拉全屏</button>
+        <button type="button" id="btn-bt" class="btn secondary">蓝牙 / 设置</button>
+      </div>
+    </div>
+
+    <div id="overlay" class="overlay">
+      <div class="card">
+        <h1>DashPlay Rust</h1>
+        <p id="overlay-msg">等待 iPhone 无线 CarPlay 连接...</p>
+        <div id="overlay-meta" class="meta"></div>
+        <div id="fullscreen-caveat" class="caveat hidden"></div>
+
+        <div id="bt-panel" class="bt-panel">
+          <div class="bt-header">
+            <strong>蓝牙配对与连接</strong>
+            <div class="bt-btns">
+              <button type="button" id="btn-scan" class="btn small">扫描附近 iPhone</button>
+              <button type="button" id="btn-night" class="btn small secondary">日/夜切换</button>
+            </div>
+          </div>
+          <div id="bt-info" class="meta">正在读取蓝牙状态...</div>
+          <div id="bt-list" class="bt-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

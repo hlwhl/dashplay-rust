@@ -1,0 +1,17 @@
+[package]
+name = "mfi-auth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+core-traits = { path = "../core-traits" }
+p256.workspace = true
+pkcs8.workspace = true
+rsa.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+signature.workspace = true
+
+[dev-dependencies]
+rand_core.workspace = true

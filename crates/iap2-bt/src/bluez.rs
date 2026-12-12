@@ -1,0 +1,398 @@
+use crate::wireless::{run_wireless_iap2_session, WirelessCarPlayInfo};
+use anyhow::Result;
+use core_traits::MfiProvider;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+pub const IAP2_UUID: &str = "00000000-deca-fade-deca-deafdecacafe";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BluetoothDeviceInfo {
+    pub address: String,
+    pub name: String,
+    pub paired: bool,
+    pub connected: bool,
+    pub trusted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BluetoothAdapterStatus {
+    pub available: bool,
+    pub powered: bool,
+    pub discovering: bool,
+    pub address: Option<String>,
+    pub devices: Vec<BluetoothDeviceInfo>,
+    pub error: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+mod linux_impl {
+    use super::*;
+    use std::collections::HashMap;
+    use std::os::fd::{IntoRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream as StdUnixStream;
+    use tokio::net::UnixStream;
+    use tokio::sync::oneshot;
+    use tracing::{info, warn};
+    use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+    use zbus::{interface, Connection};
+
+    type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
+
+    pub async fn connect_bus(dbus_address: Option<&str>) -> Result<Connection> {
+        let conn = if let Some(addr) = dbus_address {
+            zbus::connection::Builder::address(addr)?.build().await?
+        } else {
+            Connection::system().await?
+        };
+        Ok(conn)
+    }
+
+    async fn get_managed_objects(conn: &Connection) -> Result<ManagedObjects> {
+        let reply = conn
+            .call_method(
+                Some("org.bluez"),
+                "/",
+                Some("org.freedesktop.DBus.ObjectManager"),
+                "GetManagedObjects",
+                &(),
+            )
+            .await?;
+        Ok(reply.body().deserialize()?)
+    }
+
+    fn prop_str(props: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+        props
+            .get(key)
+            .and_then(|v| <&str>::try_from(v).ok().map(|s| s.to_string()))
+    }
+
+    fn prop_bool(props: &HashMap<String, OwnedValue>, key: &str) -> bool {
+        props
+            .get(key)
+            .and_then(|v| bool::try_from(v).ok())
+            .unwrap_or(false)
+    }
+
+    pub async fn get_status(dbus_address: Option<&str>) -> BluetoothAdapterStatus {
+        let Ok(conn) = connect_bus(dbus_address).await else {
+            return BluetoothAdapterStatus {
+                available: false,
+                powered: false,
+                discovering: false,
+                address: None,
+                devices: Vec::new(),
+                error: Some("D-Bus / BlueZ unavailable".into()),
+            };
+        };
+
+        let Ok(objects) = get_managed_objects(&conn).await else {
+            return BluetoothAdapterStatus {
+                available: false,
+                powered: false,
+                discovering: false,
+                address: None,
+                devices: Vec::new(),
+                error: Some("org.bluez GetManagedObjects failed".into()),
+            };
+        };
+
+        let mut adapter_path: Option<String> = None;
+        let mut powered = false;
+        let mut discovering = false;
+        let mut address: Option<String> = None;
+
+        for (path, ifaces) in &objects {
+            if let Some(aprops) = ifaces.get("org.bluez.Adapter1") {
+                adapter_path = Some(path.as_str().to_string());
+                powered = prop_bool(aprops, "Powered");
+                discovering = prop_bool(aprops, "Discovering");
+                address = prop_str(aprops, "Address");
+                break;
+            }
+        }
+
+        let mut devices = Vec::new();
+        for (_path, ifaces) in &objects {
+            if let Some(dprops) = ifaces.get("org.bluez.Device1") {
+                if let Some(addr) = prop_str(dprops, "Address") {
+                    let name = prop_str(dprops, "Alias")
+                        .or_else(|| prop_str(dprops, "Name"))
+                        .unwrap_or_else(|| addr.clone());
+                    devices.push(BluetoothDeviceInfo {
+                        address: addr.to_uppercase(),
+                        name,
+                        paired: prop_bool(dprops, "Paired"),
+                        connected: prop_bool(dprops, "Connected"),
+                        trusted: prop_bool(dprops, "Trusted"),
+                    });
+                }
+            }
+        }
+        devices.sort_by(|a, b| b.paired.cmp(&a.paired).then_with(|| a.name.cmp(&b.name)));
+
+        BluetoothAdapterStatus {
+            available: adapter_path.is_some(),
+            powered,
+            discovering,
+            address,
+            devices,
+            error: if adapter_path.is_none() {
+                Some("no hci adapter registered in BlueZ".into())
+            } else {
+                None
+            },
+        }
+    }
+
+    pub async fn power_on_adapter(dbus_address: Option<&str>) -> Result<String> {
+        let conn = connect_bus(dbus_address).await?;
+        let objects = get_managed_objects(&conn).await?;
+        let adapter_path = objects
+            .iter()
+            .find(|(_, ifaces)| ifaces.contains_key("org.bluez.Adapter1"))
+            .map(|(p, _)| p.as_str().to_string())
+            .ok_or_else(|| anyhow::anyhow!("no BlueZ adapter found"))?;
+
+        for (prop, val) in [
+            ("Powered", Value::from(true)),
+            ("Pairable", Value::from(true)),
+            ("Discoverable", Value::from(true)),
+        ] {
+            let _ = conn
+                .call_method(
+                    Some("org.bluez"),
+                    adapter_path.as_str(),
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Set",
+                    &("org.bluez.Adapter1", prop, val),
+                )
+                .await;
+        }
+        let status = get_status(dbus_address).await;
+        Ok(status
+            .address
+            .unwrap_or_else(|| "02:50:74:FC:77:01".to_string()))
+    }
+
+    pub async fn set_discovery(dbus_address: Option<&str>, enable: bool) -> Result<()> {
+        let conn = connect_bus(dbus_address).await?;
+        let objects = get_managed_objects(&conn).await?;
+        let adapter_path = objects
+            .iter()
+            .find(|(_, ifaces)| ifaces.contains_key("org.bluez.Adapter1"))
+            .map(|(p, _)| p.as_str().to_string())
+            .ok_or_else(|| anyhow::anyhow!("no BlueZ adapter found"))?;
+
+        let method = if enable {
+            "StartDiscovery"
+        } else {
+            "StopDiscovery"
+        };
+        let _ = conn
+            .call_method(
+                Some("org.bluez"),
+                adapter_path.as_str(),
+                Some("org.bluez.Adapter1"),
+                method,
+                &(),
+            )
+            .await;
+        Ok(())
+    }
+
+    pub async fn pair_and_trust(dbus_address: Option<&str>, mac: &str) -> Result<()> {
+        let conn = connect_bus(dbus_address).await?;
+        let target = find_device_path(&conn, mac).await?;
+        let _ = conn
+            .call_method(
+                Some("org.bluez"),
+                target.as_str(),
+                Some("org.freedesktop.DBus.Properties"),
+                "Set",
+                &("org.bluez.Device1", "Trusted", Value::from(true)),
+            )
+            .await;
+        conn.call_method(
+            Some("org.bluez"),
+            target.as_str(),
+            Some("org.bluez.Device1"),
+            "Pair",
+            &(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn find_device_path(conn: &Connection, mac: &str) -> Result<String> {
+        let objects = get_managed_objects(conn).await?;
+        let want = mac.to_uppercase();
+        objects
+            .iter()
+            .find_map(|(path, ifaces)| {
+                let dprops = ifaces.get("org.bluez.Device1")?;
+                let addr = prop_str(dprops, "Address")?;
+                if addr.to_uppercase() == want {
+                    Some(path.as_str().to_string())
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| anyhow::anyhow!("Bluetooth device {want} not found in BlueZ"))
+    }
+
+    struct Iap2ProfileHandler {
+        fd_tx: std::sync::Mutex<Option<oneshot::Sender<OwnedFd>>>,
+    }
+
+    #[interface(name = "org.bluez.Profile1")]
+    impl Iap2ProfileHandler {
+        fn new_connection(
+            &self,
+            _device: OwnedObjectPath,
+            fd: zbus::zvariant::OwnedFd,
+            _props: HashMap<String, OwnedValue>,
+        ) {
+            if let Some(tx) = self.fd_tx.lock().unwrap().take() {
+                let _ = tx.send(fd.into());
+            }
+        }
+
+        fn request_disconnection(&self, _device: OwnedObjectPath) {}
+        fn release(&self) {}
+    }
+
+    /// Invites a paired iPhone over BlueZ RFCOMM iAP2 and delivers Wi-Fi + CarPlayStartSession.
+    pub async fn invite_iphone(
+        dbus_address: Option<&str>,
+        mac: &str,
+        info: WirelessCarPlayInfo,
+        mfi: Arc<dyn MfiProvider>,
+    ) -> Result<()> {
+        let conn = connect_bus(dbus_address).await?;
+        let target = find_device_path(&conn, mac).await?;
+        let profile_path = ObjectPath::try_from("/com/dashplay/rust/Iap2Profile")?;
+
+        let (fd_tx, fd_rx) = oneshot::channel::<OwnedFd>();
+        conn.object_server()
+            .at(
+                profile_path.clone(),
+                Iap2ProfileHandler {
+                    fd_tx: std::sync::Mutex::new(Some(fd_tx)),
+                },
+            )
+            .await?;
+
+        let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
+        opts.insert("Name", Value::from("DashPlay Rust iAP2"));
+        opts.insert("Role", Value::from("client"));
+        opts.insert("RequireAuthentication", Value::from(true));
+        opts.insert("AutoConnect", Value::from(false));
+
+        conn.call_method(
+            Some("org.bluez"),
+            "/org/bluez",
+            Some("org.bluez.ProfileManager1"),
+            "RegisterProfile",
+            &(profile_path.clone(), IAP2_UUID, opts),
+        )
+        .await?;
+
+        info!(%mac, "inviting paired iPhone via BlueZ ConnectProfile (iAP2)");
+        let connect_res = conn
+            .call_method(
+                Some("org.bluez"),
+                target.as_str(),
+                Some("org.bluez.Device1"),
+                "ConnectProfile",
+                &(IAP2_UUID,),
+            )
+            .await;
+
+        let rfcomm_res = match connect_res {
+            Ok(_) => match tokio::time::timeout(std::time::Duration::from_secs(15), fd_rx).await {
+                Ok(Ok(owned_fd)) => {
+                    let raw = owned_fd.into_raw_fd();
+                    // Set nonblocking for Tokio UnixStream wrapper (RFCOMM socket supports stream read/write)
+                    unsafe {
+                        let flags = libc::fcntl(raw, libc::F_GETFL);
+                        libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                    }
+                    let std_stream = unsafe {
+                        <StdUnixStream as std::os::fd::FromRawFd>::from_raw_fd(raw)
+                    };
+                    let tokio_stream = UnixStream::from_std(std_stream)?;
+                    run_wireless_iap2_session(tokio_stream, info, mfi).await
+                }
+                _ => Err(anyhow::anyhow!("timed out waiting for BlueZ RFCOMM fd")),
+            },
+            Err(e) => {
+                warn!(%mac, %e, "ConnectProfile failed");
+                Err(e.into())
+            }
+        };
+
+        let _ = conn
+            .call_method(
+                Some("org.bluez"),
+                target.as_str(),
+                Some("org.bluez.Device1"),
+                "DisconnectProfile",
+                &(IAP2_UUID,),
+            )
+            .await;
+        let _ = conn
+            .call_method(
+                Some("org.bluez"),
+                "/org/bluez",
+                Some("org.bluez.ProfileManager1"),
+                "UnregisterProfile",
+                &(profile_path,),
+            )
+            .await;
+
+        rfcomm_res
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod stub_impl {
+    use super::*;
+
+    pub async fn get_status(_dbus_address: Option<&str>) -> BluetoothAdapterStatus {
+        BluetoothAdapterStatus {
+            available: false,
+            powered: false,
+            discovering: false,
+            address: Some("02:50:74:FC:77:01".into()),
+            devices: Vec::new(),
+            error: Some("BlueZ D-Bus is only active on Linux / ZTE F50".into()),
+        }
+    }
+
+    pub async fn power_on_adapter(_dbus_address: Option<&str>) -> Result<String> {
+        Ok("02:50:74:FC:77:01".into())
+    }
+
+    pub async fn set_discovery(_dbus_address: Option<&str>, _enable: bool) -> Result<()> {
+        Ok(())
+    }
+
+    pub async fn pair_and_trust(_dbus_address: Option<&str>, _mac: &str) -> Result<()> {
+        anyhow::bail!("BlueZ pairing only supported on Linux / ZTE F50")
+    }
+
+    pub async fn invite_iphone(
+        _dbus_address: Option<&str>,
+        _mac: &str,
+        _info: WirelessCarPlayInfo,
+        _mfi: Arc<dyn MfiProvider>,
+    ) -> Result<()> {
+        anyhow::bail!("BlueZ iAP2 invitation only supported on Linux / ZTE F50")
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux_impl::*;
+#[cfg(not(target_os = "linux"))]
+pub use stub_impl::*;

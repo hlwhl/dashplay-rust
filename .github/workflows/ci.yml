@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace --all-targets
+
+  build-f50-arm64:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - uses: goto-bus-stop/setup-zig@v2
+      - name: Cross-compile static ARM64 musl binary for ZTE F50
+        run: |
+          chmod +x scripts/zig-cc-aarch64-musl.sh scripts/zig-ar.sh
+          RUSTFLAGS="-C link-self-contained=no" \
+          CC_aarch64_unknown_linux_musl="$PWD/scripts/zig-cc-aarch64-musl.sh" \
+          AR_aarch64_unknown_linux_musl="$PWD/scripts/zig-ar.sh" \
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$PWD/scripts/zig-cc-aarch64-musl.sh" \
+          cargo build --release --target aarch64-unknown-linux-musl --bin dashplay-rust
+          ls -lh target/aarch64-unknown-linux-musl/release/dashplay-rust
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dashplay-rust-aarch64-musl
+          path: target/aarch64-unknown-linux-musl/release/dashplay-rust

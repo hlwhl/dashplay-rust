@@ -1,0 +1,25 @@
+[package]
+name = "web-stream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+airplay-cp = { path = "../airplay-cp" }
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+core-traits = { path = "../core-traits" }
+futures-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+iap2-bt = { path = "../iap2-bt" }
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tower.workspace = true
+tracing.workspace = true

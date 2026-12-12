@@ -1,0 +1,486 @@
+use airplay_cp::bonjour::BonjourResponder;
+use airplay_cp::info_plist::AirPlayServerConfig;
+use airplay_cp::pairing::{AirPlayIdentity, PairingStore};
+use airplay_cp::server::{run_airplay_server, AirPlayRuntime, AirPlaySessionEvent};
+use airplay_cp::session::SessionCoordinator;
+use anyhow::Result;
+use board_hal::f50_bluetooth::{setup_private_bluez, start_f50_bluetooth};
+use board_hal::{DevHostBoard, ZteF50Board, F50_BLUEZ_ROOT};
+use clap::Parser;
+use core_traits::{AudioMode, BoardHal, MfiProvider, ThermalAction, ThermalStatus, VehicleProfile};
+use iap2_bt::bluez;
+use iap2_bt::wireless::WirelessCarPlayInfo;
+use mfi_auth::{OfflineFileMfi, UnconfiguredMfi};
+use serde::Deserialize;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, Mutex as AsyncMutex};
+use tracing::{error, info, warn};
+use vehicle_profiles::{GenericBrowserProfile, TeslaConfig, TeslaFullscreenPreset, TeslaProfile};
+use web_stream::tls::{load_or_generate_tls_acceptor, serve_https};
+use web_stream::{build_router, GatewayState};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "dashplay-rust",
+    version,
+    about = "Ultra-fast pure-Rust CarPlay browser bridge for Tesla & OpenWrt (ZTE F50)"
+)]
+struct Cli {
+    /// Path to optional TOML config file
+    #[arg(short, long)]
+    config: Option<PathBuf>,
+
+    /// One-shot helper: populate /opt/dashplay-rust-bluez on ZTE F50 via OpenWrt apk --no-scripts
+    #[arg(long)]
+    setup_f50_bluez: bool,
+
+    /// Target vehicle profile: tesla | generic
+    #[arg(long, default_value = "tesla")]
+    profile: String,
+
+    /// Target hardware board HAL: zte_f50 | dev
+    #[arg(long, default_value = "dev")]
+    board: String,
+
+    /// HTTP settings & diagnostics bind address
+    #[arg(long, default_value = "0.0.0.0:18080")]
+    bind: SocketAddr,
+
+    /// HTTPS/WSS CarPlay screen bind address (required for WebCodecs Secure Context)
+    #[arg(long, default_value = "0.0.0.0:18443")]
+    https_bind: SocketAddr,
+
+    /// AirPlay RTSP bind port
+    #[arg(long, default_value_t = 7000)]
+    airplay_port: u16,
+
+    /// Persistent state directory (identity, pairings, certs, bdaddr)
+    #[arg(long, default_value = "/opt/dashplay-rust/state")]
+    state_dir: PathBuf,
+
+    /// Directory containing user-supplied identity.pk8 and certificate.p7b
+    #[arg(long, default_value = "/opt/dashplay-rust/identity/offline-mfi")]
+    identity_dir: PathBuf,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FileConfig {
+    server: Option<ServerSection>,
+    vehicle: Option<VehicleSection>,
+    board: Option<BoardSection>,
+    wifi: Option<WifiSection>,
+    mfi: Option<MfiSection>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ServerSection {
+    bind_addr: Option<String>,
+    https_bind_addr: Option<String>,
+    airplay_port: Option<u16>,
+    custom_domain: Option<String>,
+    session_hold_secs: Option<u64>,
+    state_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VehicleSection {
+    profile: Option<String>,
+    tesla: Option<TeslaSection>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TeslaSection {
+    lan_cidr: Option<String>,
+    wifi_country: Option<String>,
+    wifi_channel_5g: Option<u8>,
+    fullscreen_preset: Option<String>,
+    custom_fullscreen_template: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BoardSection {
+    kind: Option<String>,
+    thermal_warn_c: Option<f32>,
+    thermal_throttle_c: Option<f32>,
+    manage_f50_bluetooth: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WifiSection {
+    ssid: Option<String>,
+    passphrase: Option<String>,
+    channel: Option<u8>,
+    announce_ip: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MfiSection {
+    identity_dir: Option<PathBuf>,
+}
+
+fn parse_mac(s: &str) -> [u8; 6] {
+    let mut out = [0x02, 0x50, 0x74, 0xfc, 0x77, 0x01];
+    let parts: Vec<u8> = s
+        .split(':')
+        .filter_map(|p| u8::from_str_radix(p, 16).ok())
+        .collect();
+    if parts.len() == 6 {
+        out.copy_from_slice(&parts);
+    }
+    out
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,dashplay_rust=debug,airplay_cp=debug,iap2_bt=debug,web_stream=debug".into()),
+        )
+        .init();
+
+    let cli = Cli::parse();
+
+    if cli.setup_f50_bluez {
+        return setup_private_bluez(Path::new(F50_BLUEZ_ROOT)).await;
+    }
+
+    let file_cfg: FileConfig = if let Some(path) = &cli.config {
+        let raw = std::fs::read_to_string(path)?;
+        toml::from_str(&raw)?
+    } else {
+        FileConfig::default()
+    };
+
+    let bind_addr: SocketAddr = file_cfg
+        .server
+        .as_ref()
+        .and_then(|s| s.bind_addr.as_deref())
+        .map(|s| s.parse())
+        .transpose()?
+        .unwrap_or(cli.bind);
+
+    let https_bind_addr: SocketAddr = file_cfg
+        .server
+        .as_ref()
+        .and_then(|s| s.https_bind_addr.as_deref())
+        .map(|s| s.parse())
+        .transpose()?
+        .unwrap_or(cli.https_bind);
+
+    let airplay_port = file_cfg
+        .server
+        .as_ref()
+        .and_then(|s| s.airplay_port)
+        .unwrap_or(cli.airplay_port);
+
+    let session_hold_secs = file_cfg
+        .server
+        .as_ref()
+        .and_then(|s| s.session_hold_secs)
+        .unwrap_or(10);
+
+    let state_dir = file_cfg
+        .server
+        .as_ref()
+        .and_then(|s| s.state_dir.clone())
+        .unwrap_or(cli.state_dir);
+    let _ = std::fs::create_dir_all(&state_dir);
+
+    let profile_name = file_cfg
+        .vehicle
+        .as_ref()
+        .and_then(|v| v.profile.clone())
+        .unwrap_or(cli.profile);
+
+    let vehicle: Arc<dyn VehicleProfile> = match profile_name.as_str() {
+        "generic" => Arc::new(GenericBrowserProfile),
+        _ => {
+            let mut tcfg = TeslaConfig {
+                session_hold_secs,
+                ..Default::default()
+            };
+            if let Some(ts) = file_cfg.vehicle.as_ref().and_then(|v| v.tesla.as_ref()) {
+                if let Some(cidr) = &ts.lan_cidr {
+                    tcfg.lan_cidr = cidr.clone();
+                }
+                if let Some(country) = &ts.wifi_country {
+                    tcfg.wifi_country = country.clone();
+                }
+                if let Some(ch) = ts.wifi_channel_5g {
+                    tcfg.wifi_channel_5g = ch;
+                }
+                if let Some(preset) = ts.fullscreen_preset.as_deref() {
+                    tcfg.fullscreen_preset = match preset {
+                        "global_youtube" => TeslaFullscreenPreset::GlobalYoutube,
+                        "disabled" => TeslaFullscreenPreset::Disabled,
+                        "custom" => TeslaFullscreenPreset::Custom(
+                            ts.custom_fullscreen_template.clone().unwrap_or_default(),
+                        ),
+                        _ => TeslaFullscreenPreset::CnQq1905,
+                    };
+                }
+            }
+            Arc::new(TeslaProfile::new(tcfg))
+        }
+    };
+
+    let board_kind = file_cfg
+        .board
+        .as_ref()
+        .and_then(|b| b.kind.clone())
+        .unwrap_or(cli.board);
+
+    let manage_f50_bt = file_cfg
+        .board
+        .as_ref()
+        .and_then(|b| b.manage_f50_bluetooth)
+        .unwrap_or(board_kind == "zte_f50");
+
+    let board: Arc<dyn BoardHal> = match board_kind.as_str() {
+        "zte_f50" => {
+            let warn_c = file_cfg
+                .board
+                .as_ref()
+                .and_then(|b| b.thermal_warn_c)
+                .unwrap_or(75.0);
+            let throttle_c = file_cfg
+                .board
+                .as_ref()
+                .and_then(|b| b.thermal_throttle_c)
+                .unwrap_or(82.0);
+            Arc::new(ZteF50Board::new(warn_c, throttle_c))
+        }
+        _ => Arc::new(DevHostBoard),
+    };
+
+    // Bring up F50 private BlueZ natively if running on ZTE F50
+    let mut _f50_bt_handle = None;
+    let mut active_bt_mac = "02:50:74:FC:77:01".to_string();
+    if board_kind == "zte_f50" && manage_f50_bt {
+        match start_f50_bluetooth(&state_dir, "DashPlay-Rust").await {
+            Ok(handle) => {
+                active_bt_mac = handle.bdaddr.clone();
+                _f50_bt_handle = Some(handle);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let dbus = board.bluetooth_config().dbus_address;
+                match bluez::power_on_adapter(dbus.as_deref()).await {
+                    Ok(addr) => {
+                        active_bt_mac = addr;
+                        info!(%active_bt_mac, "F50 BlueZ adapter powered on");
+                    }
+                    Err(e) => warn!(%e, "BlueZ adapter power-on deferred"),
+                }
+            }
+            Err(err) => {
+                warn!(%err, "F50 private BlueZ failed to start; HTTP/HTTPS & AirPlay still running");
+            }
+        }
+    }
+
+    let identity_dir = file_cfg
+        .mfi
+        .as_ref()
+        .and_then(|m| m.identity_dir.clone())
+        .unwrap_or(cli.identity_dir);
+
+    let mfi: Arc<dyn MfiProvider> = match OfflineFileMfi::load_from_dir(&identity_dir) {
+        Ok(provider) => {
+            info!(
+                dir = %identity_dir.display(),
+                mfi_major = provider.protocol_major(),
+                "loaded offline MFi identity"
+            );
+            Arc::new(provider)
+        }
+        Err(err) => {
+            warn!(%err, "MFi identity not configured yet; place identity.pk8 & certificate.p7b to enable CarPlay auth");
+            Arc::new(UnconfiguredMfi::new(identity_dir.display().to_string()))
+        }
+    };
+
+    // Persistent AirPlay Ed25519 identity & paired iPhone store
+    let airplay_identity = AirPlayIdentity::load_or_create(&state_dir.join("identity.json"));
+    let pairings = PairingStore::load_or_create(state_dir.join("pairings.json"));
+
+    let airplay_cfg = AirPlayServerConfig {
+        device_name: "DashPlay-Rust".into(),
+        device_id: active_bt_mac.clone(),
+        bt_mac: active_bt_mac.clone(),
+        disable_audio_output: vehicle.audio_mode() == AudioMode::NativeCarBluetoothOnly,
+        ..Default::default()
+    };
+
+    let announce_ip: Ipv4Addr = file_cfg
+        .wifi
+        .as_ref()
+        .and_then(|w| w.announce_ip.as_deref())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(Ipv4Addr::new(100, 96, 0, 1));
+
+    let wifi_ssid = file_cfg
+        .wifi
+        .as_ref()
+        .and_then(|w| w.ssid.clone())
+        .unwrap_or_else(|| "DashPlay-Rust".into());
+    let wifi_pass = file_cfg
+        .wifi
+        .as_ref()
+        .and_then(|w| w.passphrase.clone())
+        .unwrap_or_default();
+    let wifi_ch = file_cfg
+        .wifi
+        .as_ref()
+        .and_then(|w| w.channel)
+        .unwrap_or(vehicle.network_policy().preferred_5g_channel);
+
+    let wifi_info = WirelessCarPlayInfo {
+        accessory_name: airplay_cfg.device_name.clone(),
+        bt_mac: parse_mac(&active_bt_mac),
+        ssid: wifi_ssid,
+        passphrase: wifi_pass,
+        channel: wifi_ch,
+        security_type: 2,
+        ip_address: announce_ip.to_string(),
+        airplay_port,
+        device_id: airplay_cfg.device_id.clone(),
+        public_key_hex: airplay_identity.public_key_hex.clone(),
+        source_version: airplay_cfg.source_version.clone(),
+    };
+
+    let (video_tx, _) = broadcast::channel(16);
+    let (airplay_event_tx, mut airplay_event_rx) = broadcast::channel(32);
+    let (airplay_cmd_tx, _) = broadcast::channel(128);
+
+    // Start mDNS _airplay._tcp responder
+    let _bonjour = match BonjourResponder::start(
+        airplay_cfg.clone(),
+        airplay_identity.clone(),
+        airplay_port,
+        announce_ip,
+    ) {
+        Ok(b) => Some(b),
+        Err(err) => {
+            warn!(%err, "mDNS responder failed to bind :5353");
+            None
+        }
+    };
+
+    // Start AirPlay TCP :7000 RTSP server
+    let airplay_rt = Arc::new(AirPlayRuntime {
+        config: Arc::new(AsyncMutex::new(airplay_cfg)),
+        identity: airplay_identity,
+        pairings,
+        mfi: mfi.clone(),
+        video_tx: video_tx.clone(),
+        event_tx: airplay_event_tx,
+        cmd_tx: airplay_cmd_tx.clone(),
+    });
+    let ap_bind: SocketAddr = format!("0.0.0.0:{airplay_port}").parse()?;
+    tokio::spawn(async move {
+        if let Err(err) = run_airplay_server(ap_bind, airplay_rt).await {
+            error!(%err, "AirPlay RTSP server stopped");
+        }
+    });
+
+    // TLS cert for HTTPS :18443 WebCodecs Secure Context
+    let extra_sans: Vec<String> = file_cfg
+        .server
+        .as_ref()
+        .and_then(|s| s.custom_domain.clone())
+        .into_iter()
+        .collect();
+    let (tls_acceptor, ca_cert_pem) =
+        load_or_generate_tls_acceptor(&state_dir.join("certs"), &extra_sans)?;
+
+    let state = Arc::new(GatewayState {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        vehicle: vehicle.clone(),
+        board: board.clone(),
+        mfi,
+        session: Mutex::new(SessionCoordinator::new(Duration::from_secs(
+            session_hold_secs,
+        ))),
+        last_thermal: Mutex::new(ThermalStatus {
+            temp_c: None,
+            action: ThermalAction::Normal,
+        }),
+        last_viewport: Mutex::new(None),
+        last_codec_config: Mutex::new(None),
+        ca_cert_pem,
+        wifi_info: Mutex::new(wifi_info),
+        video_tx,
+        airplay_cmd_tx,
+    });
+
+    // Wire AirPlay session lifecycle events into SessionCoordinator
+    let ev_state = state.clone();
+    tokio::spawn(async move {
+        while let Ok(ev) = airplay_event_rx.recv().await {
+            let mut coord = ev_state.session.lock().unwrap();
+            match ev {
+                AirPlaySessionEvent::Connected { peer } => {
+                    info!(%peer, "AirPlay peer connected");
+                }
+                AirPlaySessionEvent::StreamingStarted => {
+                    coord.on_iphone_stream_started();
+                }
+                AirPlaySessionEvent::Disconnected => {
+                    *ev_state.last_codec_config.lock().unwrap() = None;
+                }
+            }
+        }
+    });
+
+    // Background supervisor loop: session hold expiry + F50 CPU thermal polling
+    let sup_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(3));
+        loop {
+            interval.tick().await;
+            let thermal = sup_state.board.read_thermal().await;
+            *sup_state.last_thermal.lock().unwrap() = thermal;
+
+            let expired = {
+                let mut coord = sup_state.session.lock().unwrap();
+                coord.tick(Instant::now())
+            };
+            if expired {
+                info!("SessionHold grace period elapsed; upstream session returned to idle");
+            }
+        }
+    });
+
+    let app = build_router(state);
+
+    // Spawn HTTPS/WSS gateway (:18443)
+    let https_app = app.clone();
+    tokio::spawn(async move {
+        if let Err(err) = serve_https(https_bind_addr, tls_acceptor, https_app).await {
+            error!(%err, "HTTPS gateway stopped");
+        }
+    });
+
+    // Serve HTTP settings/diagnostics gateway (:18080)
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    info!(
+        http = %bind_addr,
+        https = %https_bind_addr,
+        airplay_port,
+        vehicle = vehicle.id(),
+        board = board.board_id(),
+        "dashplay-rust fully started"
+    );
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+            info!("shutting down dashplay-rust cleanly");
+        })
+        .await?;
+
+    Ok(())
+}

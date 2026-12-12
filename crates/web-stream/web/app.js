@@ -1,0 +1,298 @@
+(() => {
+  const canvas = document.getElementById("carplay-canvas");
+  const ctx = canvas.getContext("2d");
+  const statusPill = document.getElementById("status-pill");
+  const overlay = document.getElementById("overlay");
+  const overlayMsg = document.getElementById("overlay-msg");
+  const overlayMeta = document.getElementById("overlay-meta");
+  const caveatEl = document.getElementById("fullscreen-caveat");
+  const btnFullscreen = document.getElementById("btn-fullscreen");
+  const btnBt = document.getElementById("btn-bt");
+  const btnScan = document.getElementById("btn-scan");
+  const btnNight = document.getElementById("btn-night");
+  const btInfo = document.getElementById("bt-info");
+  const btList = document.getElementById("bt-list");
+
+  let ws = null;
+  let decoder = null;
+  let awaitingKeyFrame = true;
+  let fullscreenStrategy = null;
+  let nightMode = false;
+  let scanning = false;
+
+  function isAlreadyBorderless() {
+    if (!window.screen || !window.screen.width) return false;
+    const dpr = window.devicePixelRatio || 1;
+    return (window.innerWidth * dpr) / (window.screen.width * dpr) >= 0.94;
+  }
+
+  function sendJson(obj) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(obj));
+    }
+  }
+
+  function reportViewport() {
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(640, Math.round(window.innerWidth * dpr));
+    canvas.height = Math.max(360, Math.round(window.innerHeight * dpr));
+    sendJson({
+      type: "viewport",
+      css_width: window.innerWidth,
+      css_height: window.innerHeight,
+      device_pixel_ratio: dpr,
+      screen_width: window.screen ? window.screen.width : window.innerWidth,
+      screen_height: window.screen ? window.screen.height : window.innerHeight,
+    });
+    updateFullscreenButton();
+  }
+
+  function updateFullscreenButton() {
+    if (!fullscreenStrategy || fullscreenStrategy.mode === "disabled") {
+      btnFullscreen.classList.add("hidden");
+      return;
+    }
+    if (isAlreadyBorderless()) {
+      btnFullscreen.classList.add("hidden");
+    } else {
+      btnFullscreen.classList.remove("hidden");
+    }
+  }
+
+  function configureDecoder(isH265, descriptionBytes) {
+    if (!("VideoDecoder" in window)) {
+      overlayMsg.textContent = "当前页面不是安全上下文（请使用 HTTPS :18443）或浏览器不支持 WebCodecs";
+      return null;
+    }
+    if (decoder) {
+      try { decoder.close(); } catch (_) {}
+      decoder = null;
+    }
+    const codec = isH265 ? "hev1.1.6.L93.B0" : "avc1.640028";
+    decoder = new VideoDecoder({
+      output(frame) {
+        overlay.classList.add("hidden");
+        statusPill.textContent = "CarPlay 运行中";
+        ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+        frame.close();
+      },
+      error(err) {
+        console.error("WebCodecs error:", err);
+        awaitingKeyFrame = true;
+        try { decoder.close(); } catch (_) {}
+        decoder = null;
+      },
+    });
+    const cfg = { codec, optimizeForLatency: true };
+    if (descriptionBytes && descriptionBytes.byteLength > 0) {
+      cfg.description = descriptionBytes;
+    }
+    decoder.configure(cfg);
+    awaitingKeyFrame = true;
+    return decoder;
+  }
+
+  function handleVideoBinary(buffer) {
+    if (buffer.byteLength < 2) return;
+    const view = new DataView(buffer);
+    const flags = view.getUint8(0);
+    const isConfig = (flags & 0x80) !== 0;
+    const isH265 = (flags & 0x02) !== 0;
+
+    if (isConfig) {
+      const desc = new Uint8Array(buffer, 1);
+      configureDecoder(isH265, desc);
+      return;
+    }
+
+    if (buffer.byteLength <= 9) return;
+    const isKey = (flags & 0x01) !== 0;
+    const timestamp = Number(view.getBigUint64(1, true));
+    const payload = new Uint8Array(buffer, 9);
+
+    if (awaitingKeyFrame && !isKey) return;
+    if (!decoder || decoder.state !== "configured") {
+      configureDecoder(isH265, null);
+    }
+    if (!decoder) return;
+    awaitingKeyFrame = false;
+
+    decoder.decode(
+      new EncodedVideoChunk({
+        type: isKey ? "key" : "delta",
+        timestamp,
+        data: payload,
+      })
+    );
+  }
+
+  function connectWs() {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    ws = new WebSocket(`${proto}//${location.host}/ws`);
+    ws.binaryType = "arraybuffer";
+
+    ws.onopen = () => {
+      statusPill.textContent = "盒子已连接 · 等待 CarPlay 画面";
+      awaitingKeyFrame = true;
+      reportViewport();
+    };
+
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === "string") {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "hello") {
+          fullscreenStrategy = msg.fullscreen;
+          updateFullscreenButton();
+          if (fullscreenStrategy && fullscreenStrategy.caveat_note) {
+            caveatEl.textContent = fullscreenStrategy.caveat_note;
+            caveatEl.classList.remove("hidden");
+          }
+        }
+      } else if (ev.data instanceof ArrayBuffer) {
+        handleVideoBinary(ev.data);
+      }
+    };
+
+    ws.onclose = () => {
+      statusPill.textContent = "连接已断开，正在重连...";
+      setTimeout(connectWs, 1500);
+    };
+  }
+
+  async function refreshStatus() {
+    try {
+      const res = await fetch("/status.json", { cache: "no-store" });
+      const s = await res.json();
+      const mfiText = s.mfi_ready ? "MFi 就绪" : "缺少 MFi 认证文件 (identity.pk8 / certificate.p7b)";
+      const tempText = s.thermal && s.thermal.temp_c != null ? `${s.thermal.temp_c.toFixed(1)}°C` : "N/A";
+      overlayMeta.textContent =
+        `v${s.version} | profile=${s.vehicle_profile} | board=${s.board_id} | ${mfiText} | state=${s.session_state} | CPU=${tempText}`;
+    } catch (_) {
+      overlayMeta.textContent = "无法读取 /status.json";
+    }
+  }
+
+  async function refreshBluetooth() {
+    try {
+      const res = await fetch("/api/bluetooth/status", { cache: "no-store" });
+      const bt = await res.json();
+      if (!bt.available) {
+        btInfo.textContent = `蓝牙未就绪：${bt.error || "offline"}`;
+        btList.innerHTML = "";
+        return;
+      }
+      btInfo.textContent = `适配器 ${bt.address || "-"} | Powered=${bt.powered} | 扫描中=${bt.discovering}`;
+      btList.innerHTML = "";
+      for (const dev of bt.devices || []) {
+        const row = document.createElement("div");
+        row.className = "bt-row";
+        const label = document.createElement("span");
+        label.textContent = `${dev.name} (${dev.address}) ${dev.paired ? "[已配对]" : ""}`;
+        const act = document.createElement("button");
+        act.type = "button";
+        act.className = "btn small";
+        act.textContent = dev.paired ? "连接 CarPlay" : "配对";
+        act.onclick = async () => {
+          act.disabled = true;
+          const endpoint = dev.paired ? "/api/bluetooth/invite" : "/api/bluetooth/pair";
+          await fetch(endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ address: dev.address }),
+          });
+          setTimeout(() => { act.disabled = false; refreshBluetooth(); }, 1200);
+        };
+        row.appendChild(label);
+        row.appendChild(act);
+        btList.appendChild(row);
+      }
+    } catch (_) {
+      btInfo.textContent = "蓝牙状态读取失败";
+    }
+  }
+
+  btnFullscreen.addEventListener("click", async () => {
+    if (!fullscreenStrategy) return;
+    if (fullscreenStrategy.mode === "native_api") {
+      if (document.documentElement.requestFullscreen) {
+        document.documentElement.requestFullscreen().catch(() => {});
+      }
+      return;
+    }
+    if (fullscreenStrategy.mode === "redirect_chain") {
+      btnFullscreen.disabled = true;
+      btnFullscreen.textContent = "正在跳转全屏...";
+      sendJson({ type: "fullscreen_intent" });
+      try {
+        const target = encodeURIComponent(window.location.href);
+        const res = await fetch(`/api/fullscreen-url?current_url=${target}`, { cache: "no-store" });
+        const data = await res.json();
+        if (data.redirect_url) {
+          window.location.href = data.redirect_url;
+          return;
+        }
+      } catch (e) {
+        console.error("Fullscreen redirect lookup failed:", e);
+      }
+      btnFullscreen.disabled = false;
+      btnFullscreen.textContent = "特斯拉全屏";
+    }
+  });
+
+  btnBt.addEventListener("click", () => {
+    overlay.classList.toggle("hidden");
+    refreshStatus();
+    refreshBluetooth();
+  });
+
+  btnScan.addEventListener("click", async () => {
+    scanning = !scanning;
+    btnScan.textContent = scanning ? "停止扫描" : "扫描附近 iPhone";
+    await fetch("/api/bluetooth/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enable: scanning }),
+    });
+    refreshBluetooth();
+  });
+
+  btnNight.addEventListener("click", () => {
+    nightMode = !nightMode;
+    sendJson({ type: "night_mode", night: nightMode });
+  });
+
+  function bindPointer(phase, ev) {
+    const rect = canvas.getBoundingClientRect();
+    const x_norm = rect.width > 0 ? (ev.clientX - rect.left) / rect.width : 0;
+    const y_norm = rect.height > 0 ? (ev.clientY - rect.top) / rect.height : 0;
+    sendJson({
+      type: "touch",
+      phase,
+      x_norm,
+      y_norm,
+      pointer_id: ev.pointerId & 0xff,
+    });
+  }
+
+  canvas.addEventListener("pointerdown", (e) => bindPointer("down", e));
+  canvas.addEventListener("pointermove", (e) => {
+    if (e.buttons > 0) bindPointer("move", e);
+  });
+  canvas.addEventListener("pointerup", (e) => bindPointer("up", e));
+  canvas.addEventListener("pointercancel", (e) => bindPointer("cancel", e));
+
+  window.addEventListener("pageshow", () => {
+    if (document.activeElement && document.activeElement.blur) {
+      document.activeElement.blur();
+    }
+  });
+  window.addEventListener("resize", reportViewport);
+
+  connectWs();
+  refreshStatus();
+  refreshBluetooth();
+  setInterval(refreshStatus, 5000);
+  setInterval(() => {
+    if (!overlay.classList.contains("hidden")) refreshBluetooth();
+  }, 5000);
+})();

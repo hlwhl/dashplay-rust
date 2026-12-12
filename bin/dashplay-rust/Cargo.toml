@@ -1,0 +1,22 @@
+[package]
+name = "dashplay-rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+airplay-cp = { path = "../../crates/airplay-cp" }
+anyhow.workspace = true
+axum.workspace = true
+board-hal = { path = "../../crates/board-hal" }
+clap.workspace = true
+core-traits = { path = "../../crates/core-traits" }
+iap2-bt = { path = "../../crates/iap2-bt" }
+mfi-auth = { path = "../../crates/mfi-auth" }
+serde.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+vehicle-profiles = { path = "../../crates/vehicle-profiles" }
+web-stream = { path = "../../crates/web-stream" }

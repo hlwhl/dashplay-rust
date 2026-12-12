@@ -1,0 +1,33 @@
+# dashplay-rust 示例配置（中兴 F50 + 特斯拉）
+
+[server]
+bind_addr = "0.0.0.0:18080"
+# 生产环境建议配合域名与 Let's Encrypt 证书走 443
+public_url = "https://car.example.com/"
+# 全屏跳转/页面重载期间，保留 iPhone AirPlay 会话的宽限秒数
+session_hold_secs = 10
+
+[vehicle]
+# 可选: "tesla" | "generic"
+profile = "tesla"
+
+[vehicle.tesla]
+# 特斯拉浏览器拒绝 192.168/10/172.16，使用 CGNAT 网段
+lan_cidr = "100.96.0.1/24"
+wifi_country = "CN"
+wifi_channel_5g = 149
+# 全屏跳转预设: "cn_qq_1905" | "global_youtube" | "custom" | "disabled"
+fullscreen_preset = "cn_qq_1905"
+# 当 fullscreen_preset = "custom" 时生效，{url} 会被替换为当前投屏页 URL
+custom_fullscreen_template = ""
+
+[board]
+# 可选: "zte_f50" | "dev"
+kind = "zte_f50"
+# F50 芯片温度保护阈值（摄氏度）
+thermal_warn_c = 75.0
+thermal_throttle_c = 82.0
+
+[mfi]
+# 用户自备的离线认证文件目录（绝不随仓库分发）
+identity_dir = "/opt/dashplay-rust/identity/offline-mfi"

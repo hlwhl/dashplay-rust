@@ -1,0 +1,35 @@
+# Rust build artifacts
+/target
+**/target
+Cargo.lock
+
+# Secrets, MFi accessory identities, and TLS certs (NEVER commit!)
+*.pk8
+*.p7b
+*.p12
+*.pfx
+*.pem
+*.key
+*.crt
+*.cer
+*.der
+identity/
+offline-mfi/
+certs/
+secrets/
+
+# Vendor firmware dumps & router backups (NEVER commit!)
+*.bin
+*.img
+*.img.gz
+*.nv
+*.qcn
+firmware/
+backups/
+
+# Local configs & runtime state
+config.local.toml
+*.log
+.DS_Store
+.env
+.env.*

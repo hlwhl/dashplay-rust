@@ -1,0 +1,9 @@
+[package]
+name = "vehicle-profiles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+core-traits = { path = "../core-traits" }
+serde.workspace = true

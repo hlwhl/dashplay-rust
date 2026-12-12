@@ -1,0 +1,30 @@
+[package]
+name = "airplay-cp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes.workspace = true
+anyhow.workspace = true
+bytes.workspace = true
+chacha20poly1305.workspace = true
+core-traits = { path = "../core-traits" }
+ctr.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+num-bigint.workspace = true
+plist.workspace = true
+rand.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+x25519-dalek.workspace = true
