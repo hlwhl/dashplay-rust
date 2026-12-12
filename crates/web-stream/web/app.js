@@ -27,6 +27,8 @@
   let nightMode = false;
   let scanning = false;
   let hasVideoFrame = false;
+  let lastConfigKey = null;
+  let lastKeyframeAskMs = 0;
 
   function setOverlayVisible(visible) {
     if (visible) {
@@ -88,10 +90,30 @@
     return "avc1.640028";
   }
 
+  function bytesKey(isH265, bytes) {
+    if (!bytes) return `${isH265 ? 1 : 0}:none`;
+    let s = `${isH265 ? 1 : 0}:`;
+    for (let i = 0; i < bytes.length; i++) s += bytes[i].toString(16).padStart(2, "0");
+    return s;
+  }
+
+  function requestKeyframeThrottled() {
+    const now = Date.now();
+    if (now - lastKeyframeAskMs < 1500) return;
+    lastKeyframeAskMs = now;
+    sendJson({ type: "request_keyframe" });
+  }
+
   function configureDecoder(isH265, descriptionBytes) {
     if (!("VideoDecoder" in window)) {
       overlayMsg.textContent = "当前页面不是安全上下文（请使用 HTTPS 域名或 :18443 端口访问以启用 WebCodecs）";
       return null;
+    }
+    const key = bytesKey(isH265, descriptionBytes);
+    // CRITICAL: iPhone repeats identical VideoConfig with every IDR keyframe!
+    // Never tear down a running decoder when config is unchanged.
+    if (decoder && decoder.state === "configured" && lastConfigKey === key) {
+      return decoder;
     }
     if (decoder) {
       try { decoder.close(); } catch (_) {}
@@ -102,8 +124,10 @@
       output(frame) {
         hasVideoFrame = true;
         idleHint.classList.add("hidden");
-        setOverlayVisible(false);
-        statusPill.textContent = "CarPlay 运行中";
+        if (!overlay.classList.contains("hidden") && !window.__userOpenedSettings) {
+          setOverlayVisible(false);
+        }
+        statusPill.textContent = `CarPlay 运行中 (${frame.displayWidth}×${frame.displayHeight})`;
         if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
           canvas.width = frame.displayWidth;
           canvas.height = frame.displayHeight;
@@ -115,9 +139,10 @@
         console.error("WebCodecs error:", err);
         overlayMsg.textContent = `视频解码错误: ${err && err.message ? err.message : err}`;
         awaitingKeyFrame = true;
+        lastConfigKey = null;
         try { decoder.close(); } catch (_) {}
         decoder = null;
-        sendJson({ type: "request_keyframe" });
+        requestKeyframeThrottled();
       },
     });
     const cfg = { codec, optimizeForLatency: true };
@@ -125,8 +150,8 @@
       cfg.description = descriptionBytes;
     }
     decoder.configure(cfg);
+    lastConfigKey = key;
     awaitingKeyFrame = true;
-    sendJson({ type: "request_keyframe" });
     return decoder;
   }
 
@@ -348,10 +373,13 @@
   });
 
   btnBt.addEventListener("click", () => {
-    setOverlayVisible(overlay.classList.contains("hidden"));
+    const willOpen = overlay.classList.contains("hidden");
+    window.__userOpenedSettings = willOpen;
+    setOverlayVisible(willOpen);
   });
 
   btnOpenSettings.addEventListener("click", () => {
+    window.__userOpenedSettings = true;
     setOverlayVisible(true);
   });
 
@@ -371,10 +399,34 @@
     sendJson({ type: "night_mode", night: nightMode });
   });
 
-  function bindPointer(phase, ev) {
+  // Compute exact rendered video rect inside object-fit: contain canvas so touch never drifts
+  function getRenderedVideoRect() {
     const rect = canvas.getBoundingClientRect();
-    const x_norm = rect.width > 0 ? (ev.clientX - rect.left) / rect.width : 0;
-    const y_norm = rect.height > 0 ? (ev.clientY - rect.top) / rect.height : 0;
+    const cw = canvas.width || rect.width || 1280;
+    const ch = canvas.height || rect.height || 720;
+    const videoAspect = cw / ch;
+    const boxAspect = rect.width / Math.max(1, rect.height);
+    let drawW = rect.width;
+    let drawH = rect.height;
+    let offsetX = 0;
+    let offsetY = 0;
+    if (boxAspect > videoAspect) {
+      drawW = rect.height * videoAspect;
+      offsetX = (rect.width - drawW) / 2;
+    } else {
+      drawH = rect.width / videoAspect;
+      offsetY = (rect.height - drawH) / 2;
+    }
+    return { left: rect.left + offsetX, top: rect.top + offsetY, width: drawW, height: drawH };
+  }
+
+  let activePointerId = null;
+
+  function bindPointer(phase, ev) {
+    ev.preventDefault();
+    const box = getRenderedVideoRect();
+    const x_norm = Math.max(0, Math.min(1, (ev.clientX - box.left) / Math.max(1, box.width)));
+    const y_norm = Math.max(0, Math.min(1, (ev.clientY - box.top) / Math.max(1, box.height)));
     sendJson({
       type: "touch",
       phase,
@@ -384,12 +436,23 @@
     });
   }
 
-  canvas.addEventListener("pointerdown", (e) => bindPointer("down", e));
-  canvas.addEventListener("pointermove", (e) => {
-    if (e.buttons > 0) bindPointer("move", e);
+  canvas.addEventListener("pointerdown", (e) => {
+    activePointerId = e.pointerId;
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    bindPointer("down", e);
   });
-  canvas.addEventListener("pointerup", (e) => bindPointer("up", e));
-  canvas.addEventListener("pointercancel", (e) => bindPointer("cancel", e));
+  canvas.addEventListener("pointermove", (e) => {
+    if (activePointerId === e.pointerId || e.buttons > 0) bindPointer("move", e);
+  });
+  canvas.addEventListener("pointerup", (e) => {
+    if (activePointerId === e.pointerId) activePointerId = null;
+    try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+    bindPointer("up", e);
+  });
+  canvas.addEventListener("pointercancel", (e) => {
+    if (activePointerId === e.pointerId) activePointerId = null;
+    bindPointer("cancel", e);
+  });
 
   window.addEventListener("pageshow", () => {
     if (document.activeElement && document.activeElement.blur) {

@@ -379,14 +379,29 @@ async fn main() -> Result<()> {
         }
     };
 
+    let airplay_cfg_shared = Arc::new(AsyncMutex::new(airplay_cfg));
     let airplay_rt = Arc::new(AirPlayRuntime {
-        config: Arc::new(AsyncMutex::new(airplay_cfg)),
+        config: airplay_cfg_shared.clone(),
         identity: airplay_identity,
         pairings,
         mfi: mfi.clone(),
         video_tx: video_tx.clone(),
         event_tx: airplay_event_tx,
         cmd_tx: airplay_cmd_tx.clone(),
+    });
+    // Also apply UpdateDisplaySize even while no AirPlay session is active yet so the very first /info matches!
+    let mut cfg_cmd_rx = airplay_cmd_tx.subscribe();
+    tokio::spawn(async move {
+        while let Ok(cmd) = cfg_cmd_rx.recv().await {
+            if let airplay_cp::server::AirPlayControlCommand::UpdateDisplaySize { width, height } = cmd {
+                let mut cfg = airplay_cfg_shared.lock().await;
+                if cfg.width_pixels != width || cfg.height_pixels != height {
+                    info!(width, height, "updated AirPlay target display dimensions from browser viewport");
+                    cfg.width_pixels = width;
+                    cfg.height_pixels = height;
+                }
+            }
+        }
     });
     let ap_bind: SocketAddr = format!("0.0.0.0:{airplay_port}").parse()?;
     tokio::spawn(async move {

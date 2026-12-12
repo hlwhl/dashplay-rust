@@ -27,6 +27,7 @@ pub enum AirPlayControlCommand {
     ForceKeyframe,
     Touch(TouchEvent),
     SetNightMode(bool),
+    UpdateDisplaySize { width: u32, height: u32 },
 }
 
 /// Callbacks emitted by the AirPlay TCP `:7000` server to update session state.
@@ -115,27 +116,40 @@ async fn handle_control_connection(
     let mut plain_buf: Vec<u8> = Vec::new();
     let mut read_buf = [0u8; 16 * 1024];
     let mut cmd_rx = rt.cmd_tx.subscribe();
+    let mut first_touch_logged = false;
 
     loop {
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 if let Ok(cmd) = cmd {
-                    if let Some(tx) = &sess.event_cmd_tx {
-                        match cmd {
-                            AirPlayControlCommand::ForceKeyframe => {
+                    match cmd {
+                        AirPlayControlCommand::UpdateDisplaySize { width, height } => {
+                            let mut cfg = rt.config.lock().await;
+                            cfg.width_pixels = width;
+                            cfg.height_pixels = height;
+                        }
+                        AirPlayControlCommand::ForceKeyframe => {
+                            if let Some(tx) = &sess.event_cmd_tx {
                                 let _ = tx.try_send(force_keyframe_command());
                             }
-                            AirPlayControlCommand::SetNightMode(night) => {
+                        }
+                        AirPlayControlCommand::SetNightMode(night) => {
+                            if let Some(tx) = &sess.event_cmd_tx {
                                 let _ = tx.try_send(night_mode_command(night));
                             }
-                            AirPlayControlCommand::Touch(ev) => {
+                        }
+                        AirPlayControlCommand::Touch(ev) => {
+                            if let Some(tx) = &sess.event_cmd_tx {
                                 let cfg = rt.config.lock().await;
-                                let contact = TouchContact {
-                                    x: ev.x_norm * (cfg.width_pixels as f32),
-                                    y: ev.y_norm * (cfg.height_pixels as f32),
-                                    down: matches!(ev.phase, TouchPhase::Down | TouchPhase::Move),
-                                };
+                                let x = ev.x_norm.clamp(0.0, 1.0) * (cfg.width_pixels as f32);
+                                let y = ev.y_norm.clamp(0.0, 1.0) * (cfg.height_pixels as f32);
+                                let down = matches!(ev.phase, TouchPhase::Down | TouchPhase::Move);
+                                let contact = TouchContact { x, y, down };
                                 let report = hid::encode_touch_report(&[contact]);
+                                if !first_touch_logged {
+                                    first_touch_logged = true;
+                                    info!(x = x.round() as u32, y = y.round() as u32, down, "AirPlay first HID touch report sent");
+                                }
                                 let _ = tx.try_send(hid_report_command(hid::TOUCH_HID_UID, report));
                             }
                         }

@@ -485,8 +485,16 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
         if let Message::Text(text) = msg {
             match serde_json::from_str::<ClientMessage>(&text) {
                 Ok(ClientMessage::Viewport(vp)) => {
-                    debug!(?vp, "received browser viewport update");
+                    let (mut w, mut h) = vp.stream_dimensions();
+                    // Fit within 1920x1080 while strictly preserving the browser's exact aspect ratio (even dims)
+                    let scale = (1920.0f32 / w as f32).min(1080.0f32 / h as f32).min(1.0);
+                    w = (((w as f32 * scale).round() as u32) & !1).max(800);
+                    h = (((h as f32 * scale).round() as u32) & !1).max(480);
+                    debug!(?vp, stream_w = w, stream_h = h, "received browser viewport update");
                     *state.last_viewport.lock().unwrap() = Some(vp);
+                    let _ = state
+                        .airplay_cmd_tx
+                        .send(AirPlayControlCommand::UpdateDisplaySize { width: w, height: h });
                 }
                 Ok(ClientMessage::Touch(ev)) => {
                     let _ = state.airplay_cmd_tx.send(AirPlayControlCommand::Touch(ev));
