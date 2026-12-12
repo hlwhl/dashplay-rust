@@ -2,7 +2,7 @@ pub mod tls;
 pub mod video_proxy;
 
 use acme_dns::{configure_openwrt_dns_mapping, issue_duckdns_cert, CertStatus, DuckDnsConfig};
-use airplay_cp::hid::TouchEvent;
+use airplay_cp::hid::{MultiTouchContact, TouchEvent};
 use airplay_cp::screen_stream::VideoBroadcast;
 use airplay_cp::server::AirPlayControlCommand;
 use airplay_cp::session::SessionCoordinator;
@@ -21,7 +21,8 @@ use futures_util::{SinkExt, StreamExt};
 use iap2_bt::bluez::{self, BluetoothAdapterStatus};
 use iap2_bt::wireless::WirelessCarPlayInfo;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tls::HotReloadTls;
@@ -31,6 +32,55 @@ use tracing::{debug, error, info, warn};
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
 const STYLE_CSS: &str = include_str!("../web/style.css");
+
+/// Persisted user preferences (stored in `<state_dir>/ui_prefs.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiPrefs {
+    #[serde(default = "default_auto_reconnect")]
+    pub auto_reconnect: bool,
+    /// Physical display width in millimeters reported to CarPlay `/info` (controls icon/text DPI scale).
+    /// Smaller mm = higher DPI = bigger icons; larger mm = lower DPI = wider map & more icons.
+    #[serde(default = "default_width_physical_mm")]
+    pub width_physical_mm: u32,
+    #[serde(default)]
+    pub last_paired_mac: Option<String>,
+}
+
+fn default_auto_reconnect() -> bool {
+    true
+}
+
+fn default_width_physical_mm() -> u32 {
+    240
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            auto_reconnect: true,
+            width_physical_mm: 240,
+            last_paired_mac: None,
+        }
+    }
+}
+
+impl UiPrefs {
+    pub fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+}
 
 /// Shared runtime state passed into both HTTP (:18080) and HTTPS (:18443 / VIP :443) axum servers.
 pub struct GatewayState {
@@ -42,6 +92,8 @@ pub struct GatewayState {
     pub mfi: Arc<dyn MfiProvider>,
     pub hot_tls: HotReloadTls,
     pub cert_status: Mutex<CertStatus>,
+    pub prefs: Mutex<UiPrefs>,
+    pub airplay_connected: Arc<AtomicBool>,
     pub session: Mutex<SessionCoordinator>,
     pub last_thermal: Mutex<ThermalStatus>,
     pub last_viewport: Mutex<Option<ViewportSize>>,
@@ -59,6 +111,7 @@ pub struct GatewayState {
 enum ClientMessage {
     Viewport(ViewportSize),
     Touch(TouchEvent),
+    MultiTouch { contacts: Vec<MultiTouchContact> },
     NightMode { night: bool },
     RequestKeyframe,
     FullscreenIntent,
@@ -107,6 +160,12 @@ struct ApiResult {
     message: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct UpdatePrefsBody {
+    auto_reconnect: Option<bool>,
+    width_physical_mm: Option<u32>,
+}
+
 #[derive(Debug, Serialize)]
 struct TlsStatusResponse {
     cert_status: CertStatus,
@@ -122,6 +181,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/status.json", get(serve_status))
         .route("/api/ca.crt", get(serve_ca_cert))
         .route("/api/fullscreen-url", get(serve_fullscreen_url))
+        .route("/api/prefs", get(serve_get_prefs).post(serve_set_prefs))
         .route("/api/tls/status", get(serve_tls_status))
         .route("/api/tls/duckdns", post(serve_tls_duckdns))
         .route("/api/bluetooth/status", get(serve_bt_status))
@@ -337,16 +397,54 @@ async fn serve_bt_scan(
     }
 }
 
+async fn serve_get_prefs(State(state): State<Arc<GatewayState>>) -> Json<UiPrefs> {
+    Json(state.prefs.lock().unwrap().clone())
+}
+
+async fn serve_set_prefs(
+    State(state): State<Arc<GatewayState>>,
+    Json(body): Json<UpdatePrefsBody>,
+) -> Json<UiPrefs> {
+    let updated = {
+        let mut p = state.prefs.lock().unwrap();
+        if let Some(ar) = body.auto_reconnect {
+            p.auto_reconnect = ar;
+        }
+        if let Some(w) = body.width_physical_mm {
+            let clamped = w.clamp(120, 420);
+            p.width_physical_mm = clamped;
+            let _ = state
+                .airplay_cmd_tx
+                .send(AirPlayControlCommand::UpdatePhysicalWidth { width_mm: clamped });
+        }
+        p.save(&state.state_dir.join("ui_prefs.json"));
+        p.clone()
+    };
+    info!(
+        auto_reconnect = updated.auto_reconnect,
+        width_physical_mm = updated.width_physical_mm,
+        "updated user preferences"
+    );
+    Json(updated)
+}
+
 async fn serve_bt_pair(
     State(state): State<Arc<GatewayState>>,
     Json(body): Json<MacBody>,
 ) -> Json<ApiResult> {
     let dbus = state.board.bluetooth_config().dbus_address;
     match bluez::pair_and_trust(dbus.as_deref(), &body.address).await {
-        Ok(_) => Json(ApiResult {
-            ok: true,
-            message: format!("Paired {}", body.address),
-        }),
+        Ok(_) => {
+            {
+                let mut p = state.prefs.lock().unwrap();
+                p.last_paired_mac = Some(body.address.to_uppercase());
+                p.save(&state.state_dir.join("ui_prefs.json"));
+            }
+            Json(ApiResult {
+                ok: true,
+                message: format!("Paired {}", body.address),
+            })
+        }
         Err(e) => Json(ApiResult {
             ok: false,
             message: e.to_string(),
@@ -362,6 +460,11 @@ async fn serve_bt_invite(
     let info = state.wifi_info.lock().unwrap().clone();
     let mfi = state.mfi.clone();
     let addr = body.address.clone();
+    {
+        let mut p = state.prefs.lock().unwrap();
+        p.last_paired_mac = Some(addr.to_uppercase());
+        p.save(&state.state_dir.join("ui_prefs.json"));
+    }
 
     tokio::spawn(async move {
         if let Err(err) = bluez::invite_iphone(dbus.as_deref(), &addr, info, mfi).await {
@@ -523,6 +626,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
                 }
                 Ok(ClientMessage::Touch(ev)) => {
                     let _ = state.airplay_cmd_tx.send(AirPlayControlCommand::Touch(ev));
+                }
+                Ok(ClientMessage::MultiTouch { contacts }) => {
+                    let _ = state
+                        .airplay_cmd_tx
+                        .send(AirPlayControlCommand::MultiTouch(contacts));
                 }
                 Ok(ClientMessage::NightMode { night }) => {
                     let _ = state

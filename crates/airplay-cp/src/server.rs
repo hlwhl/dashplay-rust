@@ -1,5 +1,5 @@
 use crate::crypto::{hkdf_sha512, ControlCipher};
-use crate::hid::{self, TouchContact, TouchEvent, TouchPhase};
+use crate::hid::{self, MultiTouchContact, TouchContact, TouchEvent, TouchPhase};
 use crate::info_plist::{
     build_info_plist, decode_bplist, encode_bplist, force_keyframe_command, hid_report_command,
     night_mode_command, AirPlayServerConfig, STREAM_TYPE_MAIN_SCREEN,
@@ -35,8 +35,10 @@ static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(13001);
 pub enum AirPlayControlCommand {
     ForceKeyframe,
     Touch(TouchEvent),
+    MultiTouch(Vec<MultiTouchContact>),
     SetNightMode(bool),
     UpdateDisplaySize { width: u32, height: u32 },
+    UpdatePhysicalWidth { width_mm: u32 },
     VideoPlayerReport(VideoPlayerReport),
     SetVideoPlaybackAllowed(bool),
 }
@@ -167,6 +169,10 @@ async fn handle_control_connection(
                             cfg.width_pixels = width;
                             cfg.height_pixels = height;
                         }
+                        AirPlayControlCommand::UpdatePhysicalWidth { width_mm } => {
+                            let mut cfg = rt.config.lock().await;
+                            cfg.width_physical_mm = width_mm.clamp(120, 420);
+                        }
                         AirPlayControlCommand::ForceKeyframe => {
                             if let Some(tx) = &sess.event_cmd_tx {
                                 let _ = tx.try_send(EventChannelMsg::session(force_keyframe_command()));
@@ -183,11 +189,32 @@ async fn handle_control_connection(
                                 let x = ev.x_norm.clamp(0.0, 1.0) * (cfg.width_pixels as f32);
                                 let y = ev.y_norm.clamp(0.0, 1.0) * (cfg.height_pixels as f32);
                                 let down = matches!(ev.phase, TouchPhase::Down | TouchPhase::Move);
-                                let contact = TouchContact { x, y, down };
+                                let contact = TouchContact { slot: 0, x, y, down };
                                 let report = hid::encode_touch_report(&[contact]);
                                 if !first_touch_logged {
                                     first_touch_logged = true;
                                     info!(x = x.round() as u32, y = y.round() as u32, down, "AirPlay first HID touch report sent");
+                                }
+                                let _ = tx.try_send(EventChannelMsg::session(hid_report_command(hid::TOUCH_HID_UID, report)));
+                            }
+                        }
+                        AirPlayControlCommand::MultiTouch(contacts) => {
+                            if let Some(tx) = &sess.event_cmd_tx {
+                                let cfg = rt.config.lock().await;
+                                let mapped: Vec<TouchContact> = contacts
+                                    .iter()
+                                    .take(2)
+                                    .map(|c| TouchContact {
+                                        slot: c.slot,
+                                        x: c.x_norm.clamp(0.0, 1.0) * (cfg.width_pixels as f32),
+                                        y: c.y_norm.clamp(0.0, 1.0) * (cfg.height_pixels as f32),
+                                        down: c.down,
+                                    })
+                                    .collect();
+                                let report = hid::encode_touch_report(&mapped);
+                                if !first_touch_logged {
+                                    first_touch_logged = true;
+                                    info!(fingers = mapped.len(), "AirPlay first HID multi-touch report sent");
                                 }
                                 let _ = tx.try_send(EventChannelMsg::session(hid_report_command(hid::TOUCH_HID_UID, report)));
                             }

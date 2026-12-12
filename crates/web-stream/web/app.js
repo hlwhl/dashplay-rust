@@ -12,8 +12,11 @@
   const btnOpenSettings = document.getElementById("btn-open-settings");
   const idleHint = document.getElementById("idle-hint");
   const btnScan = document.getElementById("btn-scan");
+  const btnAutoReconnect = document.getElementById("btn-auto-reconnect");
   const btnNight = document.getElementById("btn-night");
   const btnVideoAllow = document.getElementById("btn-video-allow");
+  const dpiButtons = Array.from(document.querySelectorAll(".dpi-btn"));
+  const prefsNote = document.getElementById("prefs-note");
   const videoLayer = document.getElementById("video-layer");
   const videoEl = document.getElementById("carplay-video");
   const videoTitle = document.getElementById("video-title");
@@ -31,7 +34,11 @@
   let decoder = null;
   let awaitingKeyFrame = true;
   let fullscreenStrategy = null;
-  let nightMode = false;
+  // "auto" | "dark" | "light"
+  let nightPref = localStorage.getItem("dashplay_night_pref") || "auto";
+  const darkMediaQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+  let autoReconnectEnabled = true;
+  let currentWidthMm = 240;
   let videoAllowed = true;
   let activeVideoUuid = "";
   let activeHls = null;
@@ -84,6 +91,7 @@
       refreshStatus();
       refreshBluetooth();
       refreshTls();
+      refreshPrefs();
     } else {
       overlay.classList.add("hidden");
       btnBt.textContent = "设置 / 证书";
@@ -191,6 +199,7 @@
         hasVideoFrame = true;
         idleHint.classList.add("hidden");
         if (isFirstFrame) {
+          applyNightMode();
           if (!overlay.classList.contains("hidden") && !window.__userOpenedSettings) {
             setOverlayVisible(false);
           } else if (overlay.classList.contains("hidden")) {
@@ -276,6 +285,7 @@
       statusPill.textContent = "盒子已连接 · 等待 CarPlay 画面";
       awaitingKeyFrame = true;
       reportViewport();
+      applyNightMode();
     };
 
     ws.onmessage = (ev) => {
@@ -488,10 +498,98 @@
     refreshBluetooth();
   });
 
+  function resolveNightMode() {
+    if (nightPref === "dark") return true;
+    if (nightPref === "light") return false;
+    return !!(darkMediaQuery && darkMediaQuery.matches);
+  }
+
+  function updateNightButton() {
+    if (nightPref === "auto") {
+      const darkNow = resolveNightMode();
+      btnNight.textContent = `日/夜: 自动(${darkNow ? "夜" : "日"})`;
+    } else if (nightPref === "dark") {
+      btnNight.textContent = "日/夜: 夜间";
+    } else {
+      btnNight.textContent = "日/夜: 日间";
+    }
+  }
+
+  function applyNightMode() {
+    updateNightButton();
+    sendJson({ type: "night_mode", night: resolveNightMode() });
+  }
+
+  if (darkMediaQuery) {
+    const onSchemeChange = () => {
+      if (nightPref === "auto") applyNightMode();
+    };
+    if (darkMediaQuery.addEventListener) {
+      darkMediaQuery.addEventListener("change", onSchemeChange);
+    } else if (darkMediaQuery.addListener) {
+      darkMediaQuery.addListener(onSchemeChange);
+    }
+  }
+
   btnNight.addEventListener("click", () => {
-    nightMode = !nightMode;
-    sendJson({ type: "night_mode", night: nightMode });
+    nightPref = nightPref === "auto" ? "dark" : (nightPref === "dark" ? "light" : "auto");
+    try { localStorage.setItem("dashplay_night_pref", nightPref); } catch (_) {}
+    applyNightMode();
   });
+
+  function renderPrefsUi() {
+    btnAutoReconnect.textContent = autoReconnectEnabled ? "自动重连: 开" : "自动重连: 关";
+    btnAutoReconnect.classList.toggle("active", autoReconnectEnabled);
+    for (const b of dpiButtons) {
+      const mm = Number(b.dataset.mm);
+      b.classList.toggle("active", Math.abs(mm - currentWidthMm) <= 20);
+    }
+  }
+
+  async function refreshPrefs() {
+    try {
+      const res = await fetch("/api/prefs", { cache: "no-store" });
+      const p = await res.json();
+      autoReconnectEnabled = !!p.auto_reconnect;
+      currentWidthMm = Number(p.width_physical_mm || 240);
+      renderPrefsUi();
+    } catch (_) {}
+  }
+
+  async function savePrefs(patch, noteText) {
+    try {
+      const res = await fetch("/api/prefs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      const p = await res.json();
+      autoReconnectEnabled = !!p.auto_reconnect;
+      currentWidthMm = Number(p.width_physical_mm || 240);
+      renderPrefsUi();
+      if (noteText) prefsNote.textContent = noteText;
+    } catch (_) {
+      prefsNote.textContent = "保存设置失败，请检查与盒子的连接";
+    }
+  }
+
+  btnAutoReconnect.addEventListener("click", () => {
+    const next = !autoReconnectEnabled;
+    savePrefs(
+      { auto_reconnect: next },
+      next ? "已开启上车自动无感重连（开机后自动邀请已配对 iPhone）" : "已关闭上车自动重连"
+    );
+  });
+
+  for (const b of dpiButtons) {
+    b.addEventListener("click", () => {
+      const mm = Number(b.dataset.mm);
+      savePrefs(
+        { width_physical_mm: mm },
+        `已切换显示密度 (${b.textContent} / ${mm}mm)，下次重连 CarPlay 生效`
+      );
+    });
+  }
 
   btnVideoAllow.addEventListener("click", () => {
     videoAllowed = !videoAllowed;
@@ -691,39 +789,83 @@
     return { left: rect.left + offsetX, top: rect.top + offsetY, width: drawW, height: drawH };
   }
 
-  let activePointerId = null;
+  // True 2-finger multitouch tracking with stable HID contact slots (0 and 1) for pinch-to-zoom
+  const activeTouches = new Map(); // pointerId -> { slot, x_norm, y_norm, down }
 
-  function bindPointer(phase, ev) {
-    ev.preventDefault();
+  function allocTouchSlot() {
+    const used = new Set();
+    for (const t of activeTouches.values()) used.add(t.slot);
+    if (!used.has(0)) return 0;
+    if (!used.has(1)) return 1;
+    return -1;
+  }
+
+  function normCoords(ev) {
     const box = getRenderedVideoRect();
-    const x_norm = Math.max(0, Math.min(1, (ev.clientX - box.left) / Math.max(1, box.width)));
-    const y_norm = Math.max(0, Math.min(1, (ev.clientY - box.top) / Math.max(1, box.height)));
-    sendJson({
-      type: "touch",
-      phase,
-      x_norm,
-      y_norm,
-      pointer_id: ev.pointerId & 0xff,
-    });
+    return {
+      x_norm: Math.max(0, Math.min(1, (ev.clientX - box.left) / Math.max(1, box.width))),
+      y_norm: Math.max(0, Math.min(1, (ev.clientY - box.top) / Math.max(1, box.height))),
+    };
+  }
+
+  function sendMultiTouchSnapshot() {
+    const contacts = [];
+    for (const t of activeTouches.values()) {
+      contacts.push({
+        slot: t.slot,
+        x_norm: t.x_norm,
+        y_norm: t.y_norm,
+        down: t.down,
+      });
+    }
+    if (contacts.length > 0) {
+      sendJson({ type: "multi_touch", contacts });
+    }
   }
 
   canvas.addEventListener("pointerdown", (e) => {
-    activePointerId = e.pointerId;
+    e.preventDefault();
     try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
-    bindPointer("down", e);
+    let entry = activeTouches.get(e.pointerId);
+    if (!entry) {
+      const slot = allocTouchSlot();
+      if (slot < 0) return; // CarPlay HID supports up to 2 simultaneous fingers
+      entry = { slot, x_norm: 0, y_norm: 0, down: true };
+      activeTouches.set(e.pointerId, entry);
+    }
+    const pos = normCoords(e);
+    entry.x_norm = pos.x_norm;
+    entry.y_norm = pos.y_norm;
+    entry.down = true;
+    sendMultiTouchSnapshot();
   });
+
   canvas.addEventListener("pointermove", (e) => {
-    if (activePointerId === e.pointerId || e.buttons > 0) bindPointer("move", e);
+    const entry = activeTouches.get(e.pointerId);
+    if (!entry) return;
+    e.preventDefault();
+    const pos = normCoords(e);
+    entry.x_norm = pos.x_norm;
+    entry.y_norm = pos.y_norm;
+    entry.down = true;
+    sendMultiTouchSnapshot();
   });
-  canvas.addEventListener("pointerup", (e) => {
-    if (activePointerId === e.pointerId) activePointerId = null;
+
+  function handlePointerRelease(e) {
+    const entry = activeTouches.get(e.pointerId);
+    if (!entry) return;
+    e.preventDefault();
     try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
-    bindPointer("up", e);
-  });
-  canvas.addEventListener("pointercancel", (e) => {
-    if (activePointerId === e.pointerId) activePointerId = null;
-    bindPointer("cancel", e);
-  });
+    const pos = normCoords(e);
+    entry.x_norm = pos.x_norm;
+    entry.y_norm = pos.y_norm;
+    entry.down = false;
+    sendMultiTouchSnapshot();
+    activeTouches.delete(e.pointerId);
+  }
+
+  canvas.addEventListener("pointerup", handlePointerRelease);
+  canvas.addEventListener("pointercancel", handlePointerRelease);
 
   window.addEventListener("pageshow", () => {
     if (document.activeElement && document.activeElement.blur) {
@@ -736,6 +878,8 @@
   refreshStatus();
   refreshBluetooth();
   refreshTls();
+  refreshPrefs();
+  updateNightButton();
   setInterval(refreshStatus, 5000);
   setInterval(() => {
     if (!overlay.classList.contains("hidden")) {

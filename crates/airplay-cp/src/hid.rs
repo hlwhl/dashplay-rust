@@ -27,26 +27,42 @@ pub struct TouchEvent {
     pub pointer_id: u8,
 }
 
+/// Normalized single finger slot in a multi-touch snapshot (`slot` is 0 or 1).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MultiTouchContact {
+    pub slot: u8,
+    pub x_norm: f32,
+    pub y_norm: f32,
+    pub down: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct TouchContact {
+    pub slot: u8,
     pub x: f32,
     pub y: f32,
     pub down: bool,
 }
 
-/// Encodes up to 2 touch contacts into the 12-byte HID multitouch report expected by CarPlay.
+/// Encodes up to 2 touch contacts (preserving stable slot IDs 0 and 1) into the 12-byte HID multitouch report.
 pub fn encode_touch_report(contacts: &[TouchContact]) -> Vec<u8> {
     let mut report = vec![0u8; BYTES_PER_FINGER * TOUCH_CONTACTS];
     for slot in 0..TOUCH_CONTACTS {
+        report[slot * BYTES_PER_FINGER] = slot as u8;
+    }
+    for (idx, c) in contacts.iter().take(TOUCH_CONTACTS).enumerate() {
+        let slot = if (c.slot as usize) < TOUCH_CONTACTS {
+            c.slot as usize
+        } else {
+            idx
+        };
         let offset = slot * BYTES_PER_FINGER;
         report[offset] = slot as u8;
-        if let Some(c) = contacts.get(slot) {
-            report[offset + 1] = if c.down { 0x01 } else { 0x00 };
-            let x = c.x.max(0.0).round() as u16;
-            let y = c.y.max(0.0).round() as u16;
-            report[offset + 2..offset + 4].copy_from_slice(&x.to_le_bytes());
-            report[offset + 4..offset + 6].copy_from_slice(&y.to_le_bytes());
-        }
+        report[offset + 1] = if c.down { 0x01 } else { 0x00 };
+        let x = c.x.max(0.0).round() as u16;
+        let y = c.y.max(0.0).round() as u16;
+        report[offset + 2..offset + 4].copy_from_slice(&x.to_le_bytes());
+        report[offset + 4..offset + 6].copy_from_slice(&y.to_le_bytes());
     }
     report
 }
@@ -180,3 +196,27 @@ const TELEPHONY_DESCRIPTOR: &[u8] = &[
     0x09, 0xb5, 0x09, 0xb6, 0x09, 0xb7, 0x09, 0xb8, 0x09, 0xb9, 0x09, 0xba, 0x09, 0xbb, 0x05, 0x07,
     0x09, 0x2a, 0x75, 0x08, 0x95, 0x01, 0x81, 0x00, 0xc0,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_two_finger_multitouch_preserving_stable_slots() {
+        let rep = encode_touch_report(&[
+            TouchContact { slot: 1, x: 640.0, y: 360.0, down: true },
+            TouchContact { slot: 0, x: 200.0, y: 150.0, down: false },
+        ]);
+        assert_eq!(rep.len(), 12);
+        // Slot 0
+        assert_eq!(rep[0], 0);
+        assert_eq!(rep[1], 0);
+        assert_eq!(u16::from_le_bytes([rep[2], rep[3]]), 200);
+        assert_eq!(u16::from_le_bytes([rep[4], rep[5]]), 150);
+        // Slot 1
+        assert_eq!(rep[6], 1);
+        assert_eq!(rep[7], 1);
+        assert_eq!(u16::from_le_bytes([rep[8], rep[9]]), 640);
+        assert_eq!(u16::from_le_bytes([rep[10], rep[11]]), 360);
+    }
+}

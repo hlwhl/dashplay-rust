@@ -45,8 +45,7 @@
             <strong>蓝牙配对与连接</strong>
             <div class="bt-btns">
               <button type="button" id="btn-scan" class="btn small">扫描附近 iPhone</button>
-              <button type="button" id="btn-night" class="btn small secondary">日/夜切换</button>
-              <button type="button" id="btn-video-allow" class="btn small secondary">视频: P挡允许</button>
+              <button type="button" id="btn-auto-reconnect" class="btn small secondary">自动重连: 开</button>
             </div>
           </div>
           <div class="hint-box">
@@ -55,6 +54,25 @@
           </div>
           <div id="bt-info" class="meta">正在读取蓝牙状态...</div>
           <div id="bt-list" class="bt-list"></div>
+        </div>
+
+        <div id="display-panel" class="panel-section">
+          <div class="section-header">
+            <strong>车机显示与日夜联动</strong>
+            <div class="bt-btns">
+              <button type="button" id="btn-night" class="btn small secondary">日/夜: 自动</button>
+              <button type="button" id="btn-video-allow" class="btn small secondary">视频: P挡允许</button>
+            </div>
+          </div>
+          <div class="dpi-row">
+            <span class="meta-inline">图标与字体密度（DPI）：</span>
+            <div class="dpi-btns">
+              <button type="button" class="btn small secondary dpi-btn" data-mm="175">大图标</button>
+              <button type="button" class="btn small secondary dpi-btn" data-mm="240">标准</button>
+              <button type="button" class="btn small secondary dpi-btn" data-mm="320">细腻大视野</button>
+            </div>
+          </div>
+          <div id="prefs-note" class="meta">支持双指捏合缩放地图 · 进隧道自动跟随特斯拉深色模式</div>
         </div>
 
         <div id="tls-panel" class="panel-section">

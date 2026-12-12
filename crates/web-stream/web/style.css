@@ -274,3 +274,28 @@ html, body, #stage {
   margin-top: 10px;
   flex-wrap: wrap;
 }
+
+.dpi-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+
+.meta-inline {
+  font-size: 12px;
+  color: #cbd5e1;
+}
+
+.dpi-btns {
+  display: flex;
+  gap: 6px;
+}
+
+.btn.active {
+  background: #2563eb;
+  border-color: #60a5fa;
+  color: #ffffff;
+}

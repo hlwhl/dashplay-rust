@@ -16,13 +16,14 @@ use mfi_auth::{OfflineFileMfi, UnconfiguredMfi};
 use serde::Deserialize;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 use tracing::{error, info, warn};
 use vehicle_profiles::{GenericBrowserProfile, TeslaConfig, TeslaFullscreenPreset, TeslaProfile};
 use web_stream::tls::{load_or_generate_tls, serve_https};
-use web_stream::{build_router, GatewayState};
+use web_stream::{build_router, GatewayState, UiPrefs};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -317,11 +318,13 @@ async fn main() -> Result<()> {
 
     let airplay_identity = AirPlayIdentity::load_or_create(&state_dir.join("identity.json"));
     let pairings = PairingStore::load_or_create(state_dir.join("pairings.json"));
+    let initial_prefs = UiPrefs::load(&state_dir.join("ui_prefs.json"));
 
     let airplay_cfg = AirPlayServerConfig {
         device_name: "DashPlay-Rust".into(),
         device_id: active_bt_mac.clone(),
         bt_mac: active_bt_mac.clone(),
+        width_physical_mm: initial_prefs.width_physical_mm.clamp(120, 420),
         disable_audio_output: vehicle.audio_mode() == AudioMode::NativeCarBluetoothOnly,
         ..Default::default()
     };
@@ -394,17 +397,28 @@ async fn main() -> Result<()> {
         event_tx: airplay_event_tx,
         cmd_tx: airplay_cmd_tx.clone(),
     });
-    // Also apply UpdateDisplaySize even while no AirPlay session is active yet so the very first /info matches!
+    // Also apply display size / DPI updates even while no AirPlay session is active yet so the very first /info matches!
     let mut cfg_cmd_rx = airplay_cmd_tx.subscribe();
     tokio::spawn(async move {
         while let Ok(cmd) = cfg_cmd_rx.recv().await {
-            if let airplay_cp::server::AirPlayControlCommand::UpdateDisplaySize { width, height } = cmd {
-                let mut cfg = airplay_cfg_shared.lock().await;
-                if cfg.width_pixels != width || cfg.height_pixels != height {
-                    info!(width, height, "updated AirPlay target display dimensions from browser viewport");
-                    cfg.width_pixels = width;
-                    cfg.height_pixels = height;
+            match cmd {
+                airplay_cp::server::AirPlayControlCommand::UpdateDisplaySize { width, height } => {
+                    let mut cfg = airplay_cfg_shared.lock().await;
+                    if cfg.width_pixels != width || cfg.height_pixels != height {
+                        info!(width, height, "updated AirPlay target display dimensions from browser viewport");
+                        cfg.width_pixels = width;
+                        cfg.height_pixels = height;
+                    }
                 }
+                airplay_cp::server::AirPlayControlCommand::UpdatePhysicalWidth { width_mm } => {
+                    let mut cfg = airplay_cfg_shared.lock().await;
+                    let clamped = width_mm.clamp(120, 420);
+                    if cfg.width_physical_mm != clamped {
+                        info!(width_mm = clamped, "updated AirPlay physical width (DPI density)");
+                        cfg.width_physical_mm = clamped;
+                    }
+                }
+                _ => {}
             }
         }
     });
@@ -435,6 +449,9 @@ async fn main() -> Result<()> {
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or(CertStatus::SelfSigned);
 
+    let airplay_connected = Arc::new(AtomicBool::new(false));
+    let last_disconnect: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+
     let state = Arc::new(GatewayState {
         version: env!("CARGO_PKG_VERSION").to_string(),
         state_dir,
@@ -444,6 +461,8 @@ async fn main() -> Result<()> {
         mfi,
         hot_tls: hot_tls.clone(),
         cert_status: Mutex::new(initial_cert_status),
+        prefs: Mutex::new(initial_prefs),
+        airplay_connected: airplay_connected.clone(),
         session: Mutex::new(SessionCoordinator::new(Duration::from_secs(
             session_hold_secs,
         ))),
@@ -462,23 +481,87 @@ async fn main() -> Result<()> {
     });
 
     let ev_state = state.clone();
+    let ev_last_dc = last_disconnect.clone();
     tokio::spawn(async move {
         while let Ok(ev) = airplay_event_rx.recv().await {
             let mut coord = ev_state.session.lock().unwrap();
             match ev {
                 AirPlaySessionEvent::Connected { peer } => {
+                    ev_state.airplay_connected.store(true, Ordering::Relaxed);
                     info!(%peer, "AirPlay peer connected");
                 }
                 AirPlaySessionEvent::StreamingStarted => {
+                    ev_state.airplay_connected.store(true, Ordering::Relaxed);
                     coord.on_iphone_stream_started();
                 }
                 AirPlaySessionEvent::Disconnected => {
+                    ev_state.airplay_connected.store(false, Ordering::Relaxed);
+                    *ev_last_dc.lock().unwrap() = Some(Instant::now());
                     *ev_state.last_codec_config.lock().unwrap() = None;
                     *ev_state.last_keyframe.lock().unwrap() = None;
                 }
             }
         }
     });
+
+    // Hands-free auto-reconnect supervisor: automatically invites the last paired iPhone over
+    // Bluetooth iAP2 when booting in the car and no CarPlay session is active yet.
+    if board_kind == "zte_f50" && manage_f50_bt {
+        let ar_state = state.clone();
+        let ar_last_dc = last_disconnect.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let mut interval = tokio::time::interval(Duration::from_secs(12));
+            loop {
+                interval.tick().await;
+                if ar_state.airplay_connected.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let (enabled, preferred_mac) = {
+                    let p = ar_state.prefs.lock().unwrap();
+                    (p.auto_reconnect, p.last_paired_mac.clone())
+                };
+                if !enabled {
+                    continue;
+                }
+                if let Some(dc) = *ar_last_dc.lock().unwrap() {
+                    if dc.elapsed() < Duration::from_secs(6) {
+                        continue;
+                    }
+                }
+                let dbus = ar_state.board.bluetooth_config().dbus_address;
+                let bt = bluez::get_status(dbus.as_deref()).await;
+                if !bt.available || !bt.powered || bt.discovering {
+                    continue;
+                }
+                let target_mac = preferred_mac
+                    .as_deref()
+                    .and_then(|pref| {
+                        bt.devices
+                            .iter()
+                            .find(|d| d.paired && d.address.eq_ignore_ascii_case(pref))
+                            .map(|d| d.address.clone())
+                    })
+                    .or_else(|| {
+                        bt.devices
+                            .iter()
+                            .find(|d| d.paired)
+                            .map(|d| d.address.clone())
+                    });
+                let Some(mac) = target_mac else {
+                    continue;
+                };
+                let wifi_info = ar_state.wifi_info.lock().unwrap().clone();
+                let mfi = ar_state.mfi.clone();
+                info!(%mac, "auto-reconnect: inviting paired iPhone for wireless CarPlay");
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(18),
+                    bluez::invite_iphone(dbus.as_deref(), &mac, wifi_info, mfi),
+                )
+                .await;
+            }
+        });
+    }
 
     let sup_state = state.clone();
     tokio::spawn(async move {
