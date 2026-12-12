@@ -118,13 +118,20 @@ mod linux_impl {
         for (_path, ifaces) in &objects {
             if let Some(dprops) = ifaces.get("org.bluez.Device1") {
                 if let Some(addr) = prop_str(dprops, "Address") {
-                    let name = prop_str(dprops, "Alias")
-                        .or_else(|| prop_str(dprops, "Name"))
-                        .unwrap_or_else(|| addr.clone());
+                    let paired = prop_bool(dprops, "Paired");
+                    let raw_name = prop_str(dprops, "Name")
+                        .or_else(|| prop_str(dprops, "Alias"))
+                        .unwrap_or_default();
+                    let dashed_addr = addr.replace(':', "-");
+                    // Hide unnamed random BLE beacons unless already paired
+                    if !paired && (raw_name.is_empty() || raw_name.eq_ignore_ascii_case(&dashed_addr)) {
+                        continue;
+                    }
+                    let name = if raw_name.is_empty() { addr.clone() } else { raw_name };
                     devices.push(BluetoothDeviceInfo {
                         address: addr.to_uppercase(),
                         name,
-                        paired: prop_bool(dprops, "Paired"),
+                        paired,
                         connected: prop_bool(dprops, "Connected"),
                         trusted: prop_bool(dprops, "Trusted"),
                     });
@@ -187,6 +194,21 @@ mod linux_impl {
             .ok_or_else(|| anyhow::anyhow!("no BlueZ adapter found"))?;
 
         let method = if enable {
+            // Also refresh Discoverable/Pairable so iPhone can see DashPlay-Rust directly in Settings -> Bluetooth
+            for (prop, val) in [
+                ("Discoverable", Value::from(true)),
+                ("Pairable", Value::from(true)),
+            ] {
+                let _ = conn
+                    .call_method(
+                        Some("org.bluez"),
+                        adapter_path.as_str(),
+                        Some("org.freedesktop.DBus.Properties"),
+                        "Set",
+                        &("org.bluez.Adapter1", prop, val),
+                    )
+                    .await;
+            }
             "StartDiscovery"
         } else {
             "StopDiscovery"
@@ -241,6 +263,99 @@ mod linux_impl {
                 }
             })
             .ok_or_else(|| anyhow::anyhow!("Bluetooth device {want} not found in BlueZ"))
+    }
+
+    struct AutoConfirmAgent {
+        conn: Connection,
+    }
+
+    #[interface(name = "org.bluez.Agent1")]
+    impl AutoConfirmAgent {
+        fn release(&self) {}
+
+        async fn request_confirmation(
+            &self,
+            device: OwnedObjectPath,
+            passkey: u32,
+        ) -> zbus::fdo::Result<()> {
+            info!(device = %device, passkey = format!("{passkey:06}"), "BlueZ Agent1 auto-confirming SSP passkey");
+            let _ = self
+                .conn
+                .call_method(
+                    Some("org.bluez"),
+                    device.as_str(),
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Set",
+                    &("org.bluez.Device1", "Trusted", Value::from(true)),
+                )
+                .await;
+            Ok(())
+        }
+
+        async fn request_authorization(&self, device: OwnedObjectPath) -> zbus::fdo::Result<()> {
+            info!(device = %device, "BlueZ Agent1 auto-authorizing device");
+            Ok(())
+        }
+
+        async fn authorize_service(
+            &self,
+            device: OwnedObjectPath,
+            uuid: &str,
+        ) -> zbus::fdo::Result<()> {
+            info!(device = %device, %uuid, "BlueZ Agent1 authorizing service");
+            Ok(())
+        }
+
+        fn cancel(&self) {}
+    }
+
+    /// Registers a long-lived `org.bluez.Agent1` (DisplayYesNo auto-confirm) so both phone-initiated
+    /// and box-initiated SSP pairing succeed seamlessly.
+    pub fn spawn_pairing_agent(dbus_address: Option<String>) {
+        tokio::spawn(async move {
+            loop {
+                match connect_bus(dbus_address.as_deref()).await {
+                    Ok(conn) => {
+                        let agent_path = match ObjectPath::try_from("/com/dashplay/rust/Agent") {
+                            Ok(p) => p,
+                            Err(_) => return,
+                        };
+                        let agent = AutoConfirmAgent { conn: conn.clone() };
+                        if conn.object_server().at(agent_path.clone(), agent).await.is_ok() {
+                            let reg = conn
+                                .call_method(
+                                    Some("org.bluez"),
+                                    "/org/bluez",
+                                    Some("org.bluez.AgentManager1"),
+                                    "RegisterAgent",
+                                    &(agent_path.clone(), "DisplayYesNo"),
+                                )
+                                .await;
+                            let def = conn
+                                .call_method(
+                                    Some("org.bluez"),
+                                    "/org/bluez",
+                                    Some("org.bluez.AgentManager1"),
+                                    "RequestDefaultAgent",
+                                    &(agent_path,),
+                                )
+                                .await;
+                            if reg.is_ok() && def.is_ok() {
+                                info!("BlueZ DisplayYesNo pairing Agent1 registered as default");
+                                // Hold connection open until process exits or bus drops
+                                std::future::pending::<()>().await;
+                            } else {
+                                warn!(?reg, ?def, "BlueZ RegisterAgent failed; retrying in 5s");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(%err, "BlueZ Agent1 D-Bus connect failed; retrying in 5s");
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
     }
 
     struct Iap2ProfileHandler {
@@ -375,6 +490,8 @@ mod stub_impl {
     pub async fn power_on_adapter(_dbus_address: Option<&str>) -> Result<String> {
         Ok("02:50:74:FC:77:01".into())
     }
+
+    pub fn spawn_pairing_agent(_dbus_address: Option<String>) {}
 
     pub async fn set_discovery(_dbus_address: Option<&str>, _enable: bool) -> Result<()> {
         Ok(())

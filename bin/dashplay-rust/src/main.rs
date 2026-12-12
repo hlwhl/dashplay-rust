@@ -285,6 +285,7 @@ async fn main() -> Result<()> {
                     }
                     Err(e) => warn!(%e, "BlueZ adapter power-on deferred"),
                 }
+                bluez::spawn_pairing_agent(dbus);
             }
             Err(err) => {
                 warn!(%err, "F50 private BlueZ failed to start; HTTP/HTTPS & AirPlay still running");
