@@ -109,6 +109,7 @@ struct ActiveSession {
     ntp: Option<NtpClockServer>,
     screen: Option<ScreenStreamServer>,
     video_stream_id: Option<u64>,
+    last_modes_body: Vec<u8>,
     keepalive_task: Option<tokio::task::JoinHandle<()>>,
     event_cmd_tx: Option<mpsc::Sender<EventChannelMsg>>,
     event_task: Option<tokio::task::JoinHandle<()>>,
@@ -144,6 +145,7 @@ async fn handle_control_connection(
         ntp: None,
         screen: None,
         video_stream_id: None,
+        last_modes_body: Vec::new(),
         keepalive_task: None,
         event_cmd_tx: None,
         event_task: None,
@@ -459,7 +461,10 @@ async fn handle_setup(
         })
         .unwrap_or_default();
     let setup_keys: Vec<&str> = dict.keys().map(|k| k.as_str()).collect();
-    info!(?setup_keys, ?proposed, "AirPlay initial SETUP received");
+    let os_ver = dict.get("osVersion").and_then(|v| v.as_string()).unwrap_or("-");
+    let os_build = dict.get("osBuildVersion").and_then(|v| v.as_string()).unwrap_or("-");
+    let model = dict.get("model").and_then(|v| v.as_string()).unwrap_or("-");
+    info!(os_ver, os_build, model, ?setup_keys, ?proposed, "AirPlay initial SETUP received");
 
     let mut features = vec![
         Value::String("iAPChannel".into()),
@@ -486,6 +491,44 @@ async fn handle_post_command(
     rt: &Arc<AirPlayRuntime>,
 ) -> Vec<u8> {
     let Ok(Value::Dictionary(dict)) = decode_bplist(&req.body) else {
+        let sid = req.headers.get("x-apple-streamid").map(|s| s.as_str()).unwrap_or("-");
+        let ct = req.headers.get("content-type").map(|s| s.as_str()).unwrap_or("-");
+        if let Some((bplist_slice, tail_slice)) = extract_opack_bplist(&req.body) {
+            match decode_bplist(bplist_slice) {
+                Ok(embedded) => {
+                    info!(
+                        stream_id = sid,
+                        bplist_len = bplist_slice.len(),
+                        tail_hex = %hex::encode(tail_slice),
+                        embedded = ?embedded,
+                        "AirPlay POST /command (OPACK-wrapped bplist)"
+                    );
+                }
+                Err(err) => {
+                    info!(
+                        stream_id = sid,
+                        content_type = ct,
+                        %err,
+                        bplist_len = bplist_slice.len(),
+                        "AirPlay POST /command (OPACK bplist decode failed)"
+                    );
+                }
+            }
+        } else {
+            let preview_len = req.body.len().min(256);
+            let ascii: String = req.body[..preview_len]
+                .iter()
+                .map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' })
+                .collect();
+            info!(
+                stream_id = sid,
+                content_type = ct,
+                len = req.body.len(),
+                ascii = %ascii,
+                hex = %hex::encode(&req.body[..preview_len]),
+                "AirPlay POST /command (OPACK raw)"
+            );
+        }
         return build_rtsp_response(req, 200, None, &[]);
     };
 
@@ -630,7 +673,12 @@ async fn handle_post_command(
         .and_then(|v| v.as_string())
         .unwrap_or("unknown");
     if cmd_type == "modesChanged" {
-        debug!(cmd_type, "AirPlay iPhone POST /command");
+        if sess.last_modes_body != req.body {
+            sess.last_modes_body = req.body.clone();
+            info!(cmd_type, payload = ?dict, "AirPlay iPhone modesChanged (updated)");
+        } else {
+            debug!(cmd_type, "AirPlay iPhone POST /command");
+        }
     } else {
         info!(cmd_type, payload = ?dict, "AirPlay iPhone POST /command");
     }
@@ -640,6 +688,30 @@ async fn handle_post_command(
             .send(VideoPlaybackCommand::AudioOnly { enabled: true });
     }
     build_rtsp_response(req, 200, None, &[])
+}
+
+/// Extracts an exact `bplist00` slice inside an Apple OPACK `data` field (`0x91 <u8 len>` or `0x92 <u16 le len>`).
+fn extract_opack_bplist(body: &[u8]) -> Option<(&[u8], &[u8])> {
+    let pos = body.windows(8).position(|w| w == b"bplist00")?;
+    if pos >= 2 && body[pos - 2] == 0x91 {
+        let len = body[pos - 1] as usize;
+        if pos + len <= body.len() {
+            return Some((&body[pos..pos + len], &body[pos + len..]));
+        }
+    }
+    if pos >= 3 && body[pos - 3] == 0x92 {
+        let len = u16::from_le_bytes([body[pos - 2], body[pos - 1]]) as usize;
+        if pos + len <= body.len() {
+            return Some((&body[pos..pos + len], &body[pos + len..]));
+        }
+    }
+    if pos >= 5 && body[pos - 5] == 0x93 {
+        let len = u32::from_le_bytes([body[pos - 4], body[pos - 3], body[pos - 2], body[pos - 1]]) as usize;
+        if pos + len <= body.len() {
+            return Some((&body[pos..pos + len], &body[pos + len..]));
+        }
+    }
+    Some((&body[pos..], &[]))
 }
 
 async fn start_event_channel(
@@ -701,8 +773,10 @@ async fn start_event_channel(
                                 plain_buf = tail;
                                 for msg in msgs {
                                     if msg.method.starts_with("RTSP/") || msg.method.starts_with("HTTP/") {
+                                        debug!(method = %msg.method, uri = %msg.uri, body_len = msg.body.len(), "AirPlay reverse event response");
                                         continue;
                                     }
+                                    info!(method = %msg.method, uri = %msg.uri, body_len = msg.body.len(), "AirPlay reverse event request");
                                     let resp = build_rtsp_response(&msg, 200, None, &[]);
                                     let enc = cipher.encrypt(&resp);
                                     let _ = stream.write_all(&enc).await;

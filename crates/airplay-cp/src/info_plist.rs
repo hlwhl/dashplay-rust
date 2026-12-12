@@ -1,4 +1,5 @@
 use crate::hid;
+use base64::Engine;
 use plist::{Dictionary, Value};
 use std::io::Cursor;
 
@@ -8,8 +9,8 @@ pub const STREAM_TYPE_MAIN_SCREEN: i64 = 110;
 const CARPLAY_FEATURES: u64 = 0x615653aee2;
 const CARPLAY_AUDIO_FEATURES: u64 = 0x10004540a00;
 const CARPLAY_FEATURES_NO_AUDIO: u64 = CARPLAY_FEATURES & !CARPLAY_AUDIO_FEATURES;
-/// AirPlay Video (bit 0) | SupportsAirPlayVideoV2 (bit 49)
-const AIRPLAY_VIDEO_V2_FEATURES: u64 = (1u64 << 0) | (1u64 << 49);
+/// AirPlay Video (bit 0) | SupportsTLS_PSK / local media fetch (bit 35) | SupportsAirPlayVideoV2 (bit 49)
+const AIRPLAY_VIDEO_V2_FEATURES: u64 = (1u64 << 0) | (1u64 << 35) | (1u64 << 49);
 
 pub fn compute_features_bitmask(cfg: &AirPlayServerConfig) -> u64 {
     let mut f = if cfg.disable_audio_output {
@@ -206,8 +207,17 @@ pub fn build_info_plist(cfg: &AirPlayServerConfig) -> Value {
         info.insert("hevcInfo".into(), Value::Dictionary(Dictionary::new()));
     }
     if cfg.video_playback {
+        // Little-endian extended AirPlay feature bitmap (APSFeaturesHasFeature: byte n/8, bit n%8):
+        // bit 0 (Video), bit 35 (SupportsTLS_PSK), bit 49 (SupportsAirPlayVideoV2), bit 70 (SupportsOverlayUI)
+        let mut ex = [0u8; 10];
+        for bit in [0usize, 35, 49, 70] {
+            ex[bit / 8] |= 1u8 << (bit % 8);
+        }
+        let features_ex_b64 = base64::engine::general_purpose::STANDARD.encode(ex);
+
         let mut vp_info = Dictionary::new();
         vp_info.insert("videoPlaybackAllowed".into(), Value::Boolean(true));
+        vp_info.insert("featuresEx".into(), Value::String(features_ex_b64));
         info.insert("videoPlaybackInfo".into(), Value::Dictionary(vp_info));
 
         let mut caps = Dictionary::new();

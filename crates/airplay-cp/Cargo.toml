@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 aes.workspace = true
 anyhow.workspace = true
+base64.workspace = true
 bytes.workspace = true
 chacha20poly1305.workspace = true
 core-traits = { path = "../core-traits" }
