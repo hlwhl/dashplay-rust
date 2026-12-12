@@ -23,6 +23,7 @@ pub struct AirPlayServerConfig {
     pub max_fps: u32,
     pub disable_audio_output: bool,
     pub hevc: bool,
+    pub video_playback: bool,
     pub right_hand_drive: bool,
 }
 
@@ -41,6 +42,7 @@ impl Default for AirPlayServerConfig {
             max_fps: 60,
             disable_audio_output: true,
             hevc: false,
+            video_playback: true,
             right_hand_drive: false,
         }
     }
@@ -192,6 +194,22 @@ pub fn build_info_plist(cfg: &AirPlayServerConfig) -> Value {
     );
     if cfg.hevc {
         info.insert("hevcInfo".into(), Value::Dictionary(Dictionary::new()));
+    }
+    if cfg.video_playback {
+        let mut vp_info = Dictionary::new();
+        vp_info.insert("videoPlaybackAllowed".into(), Value::Boolean(true));
+        info.insert("videoPlaybackInfo".into(), Value::Dictionary(vp_info));
+
+        let mut caps = Dictionary::new();
+        caps.insert("supportsFPSSecureStop".into(), Value::Boolean(false));
+        caps.insert("supportsOfflineHLS".into(), Value::Boolean(false));
+        caps.insert("supportsStopAtEndOfQueue".into(), Value::Boolean(true));
+        caps.insert(
+            "supportsUIForAudioOnlyContent".into(),
+            Value::Boolean(false),
+        );
+        caps.insert("supportsV2ArtworkMetadata".into(), Value::Boolean(true));
+        info.insert("playbackCapabilities".into(), Value::Dictionary(caps));
     }
     Value::Dictionary(info)
 }

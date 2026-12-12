@@ -11,3 +11,4 @@ pub mod session;
 pub mod srp6a;
 pub mod tlv8;
 pub mod video;
+pub mod video_playback;

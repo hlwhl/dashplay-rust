@@ -1,4 +1,5 @@
 pub mod tls;
+pub mod video_proxy;
 
 use acme_dns::{configure_openwrt_dns_mapping, issue_duckdns_cert, CertStatus, DuckDnsConfig};
 use airplay_cp::hid::TouchEvent;
@@ -6,6 +7,7 @@ use airplay_cp::screen_stream::VideoBroadcast;
 use airplay_cp::server::AirPlayControlCommand;
 use airplay_cp::session::SessionCoordinator;
 use airplay_cp::video::{LagGate, VideoCodec};
+use airplay_cp::video_playback::{VideoPlaybackCommand, VideoPlayerReport};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
@@ -48,6 +50,7 @@ pub struct GatewayState {
     pub ca_cert_pem: Mutex<Vec<u8>>,
     pub wifi_info: Mutex<WirelessCarPlayInfo>,
     pub video_tx: broadcast::Sender<VideoBroadcast>,
+    pub video_playback_tx: broadcast::Sender<VideoPlaybackCommand>,
     pub airplay_cmd_tx: broadcast::Sender<AirPlayControlCommand>,
 }
 
@@ -59,6 +62,8 @@ enum ClientMessage {
     NightMode { night: bool },
     RequestKeyframe,
     FullscreenIntent,
+    VideoReport(VideoPlayerReport),
+    SetVideoAllowed { allowed: bool },
     Ping,
 }
 
@@ -71,6 +76,7 @@ enum ServerMessage {
         suppress_virtual_keyboard: bool,
         fullscreen: core_traits::FullscreenStrategy,
     },
+    VideoPlayback(VideoPlaybackCommand),
 }
 
 #[derive(Debug, Deserialize)]
@@ -122,6 +128,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/api/bluetooth/scan", post(serve_bt_scan))
         .route("/api/bluetooth/pair", post(serve_bt_pair))
         .route("/api/bluetooth/invite", post(serve_bt_invite))
+        .route("/api/video/proxy", get(video_proxy::serve_video_proxy))
         .route("/ws", get(ws_upgrade))
         .with_state(state)
 }
@@ -444,39 +451,57 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
     }
 
     let mut video_rx = state.video_tx.subscribe();
+    let mut vp_rx = state.video_playback_tx.subscribe();
     let state_for_send = state.clone();
 
     let send_task = tokio::spawn(async move {
         loop {
-            match video_rx.recv().await {
-                Ok(VideoBroadcast::Config { codec, codec_data }) => {
-                    *state_for_send.last_codec_config.lock().unwrap() =
-                        Some((codec, codec_data.clone()));
-                    let pkt = pack_codec_config(codec, &codec_data);
-                    if ws_tx.send(Message::Binary(pkt.into())).await.is_err() {
-                        break;
+            tokio::select! {
+                vp_res = vp_rx.recv() => {
+                    match vp_res {
+                        Ok(cmd) => {
+                            if let Ok(text) = serde_json::to_string(&ServerMessage::VideoPlayback(cmd)) {
+                                if ws_tx.send(Message::Text(text.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
-                Ok(VideoBroadcast::Frame(frame)) => {
-                    if frame.is_keyframe {
-                        *state_for_send.last_keyframe.lock().unwrap() = Some(frame.clone());
-                    }
-                    if !lag_gate.accept(&frame) {
-                        continue;
-                    }
-                    let packet = pack_video_frame(&frame);
-                    if ws_tx.send(Message::Binary(packet.into())).await.is_err() {
-                        break;
+                v_res = video_rx.recv() => {
+                    match v_res {
+                        Ok(VideoBroadcast::Config { codec, codec_data }) => {
+                            *state_for_send.last_codec_config.lock().unwrap() =
+                                Some((codec, codec_data.clone()));
+                            let pkt = pack_codec_config(codec, &codec_data);
+                            if ws_tx.send(Message::Binary(pkt.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(VideoBroadcast::Frame(frame)) => {
+                            if frame.is_keyframe {
+                                *state_for_send.last_keyframe.lock().unwrap() = Some(frame.clone());
+                            }
+                            if !lag_gate.accept(&frame) {
+                                continue;
+                            }
+                            let packet = pack_video_frame(&frame);
+                            if ws_tx.send(Message::Binary(packet.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(skipped, "WebSocket client lagged; engaging LagGate and requesting IDR");
+                            lag_gate.request_resync();
+                            let _ = state_for_send
+                                .airplay_cmd_tx
+                                .send(AirPlayControlCommand::ForceKeyframe);
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    warn!(skipped, "WebSocket client lagged; engaging LagGate and requesting IDR");
-                    lag_gate.request_resync();
-                    let _ = state_for_send
-                        .airplay_cmd_tx
-                        .send(AirPlayControlCommand::ForceKeyframe);
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     });
@@ -513,6 +538,16 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
                     info!("received Tesla fullscreen redirect intent; holding session alive");
                     let mut coord = state.session.lock().unwrap();
                     coord.on_fullscreen_redirect_intent();
+                }
+                Ok(ClientMessage::VideoReport(report)) => {
+                    let _ = state
+                        .airplay_cmd_tx
+                        .send(AirPlayControlCommand::VideoPlayerReport(report));
+                }
+                Ok(ClientMessage::SetVideoAllowed { allowed }) => {
+                    let _ = state
+                        .airplay_cmd_tx
+                        .send(AirPlayControlCommand::SetVideoPlaybackAllowed(allowed));
                 }
                 Ok(ClientMessage::Ping) => {}
                 Err(err) => {

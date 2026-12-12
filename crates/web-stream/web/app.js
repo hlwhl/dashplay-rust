@@ -13,6 +13,12 @@
   const idleHint = document.getElementById("idle-hint");
   const btnScan = document.getElementById("btn-scan");
   const btnNight = document.getElementById("btn-night");
+  const btnVideoAllow = document.getElementById("btn-video-allow");
+  const videoLayer = document.getElementById("video-layer");
+  const videoEl = document.getElementById("carplay-video");
+  const videoTitle = document.getElementById("video-title");
+  const videoNotice = document.getElementById("video-notice");
+  const btnCloseVideo = document.getElementById("btn-close-video");
   const btInfo = document.getElementById("bt-info");
   const btList = document.getElementById("bt-list");
   const tlsStatus = document.getElementById("tls-status");
@@ -26,6 +32,11 @@
   let awaitingKeyFrame = true;
   let fullscreenStrategy = null;
   let nightMode = false;
+  let videoAllowed = true;
+  let activeVideoUuid = "";
+  let activeHls = null;
+  let lastVideoReportMs = 0;
+  let hlsLoadPromise = null;
   let scanning = false;
   let hasVideoFrame = false;
   let lastConfigKey = null;
@@ -277,6 +288,8 @@
             caveatEl.textContent = fullscreenStrategy.caveat_note;
             caveatEl.classList.remove("hidden");
           }
+        } else if (msg.type === "video_playback") {
+          handleVideoPlaybackCommand(msg);
         }
       } else if (ev.data instanceof ArrayBuffer) {
         handleVideoBinary(ev.data);
@@ -478,6 +491,183 @@
   btnNight.addEventListener("click", () => {
     nightMode = !nightMode;
     sendJson({ type: "night_mode", night: nightMode });
+  });
+
+  btnVideoAllow.addEventListener("click", () => {
+    videoAllowed = !videoAllowed;
+    btnVideoAllow.textContent = videoAllowed ? "视频: P挡允许" : "视频: 仅音频";
+    sendJson({ type: "set_video_allowed", allowed: videoAllowed });
+  });
+
+  function showVideoNotice(text) {
+    if (!text) {
+      videoNotice.classList.add("hidden");
+      videoNotice.textContent = "";
+    } else {
+      videoNotice.textContent = text;
+      videoNotice.classList.remove("hidden");
+    }
+  }
+
+  function destroyHls() {
+    if (activeHls) {
+      try { activeHls.destroy(); } catch (_) {}
+      activeHls = null;
+    }
+  }
+
+  function sendVideoReport(state, reason = null, error = null) {
+    if (!activeVideoUuid) return;
+    sendJson({
+      type: "video_report",
+      uuid: activeVideoUuid,
+      state,
+      position: Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0,
+      duration: Number.isFinite(videoEl.duration) ? videoEl.duration : 0,
+      rate: videoEl.paused ? 0 : (videoEl.playbackRate || 1),
+      ready_to_play: videoEl.readyState >= 2,
+      reason,
+      error,
+    });
+  }
+
+  function ensureHlsJs() {
+    if (window.Hls) return Promise.resolve(window.Hls);
+    if (hlsLoadPromise) return hlsLoadPromise;
+    hlsLoadPromise = new Promise((resolve) => {
+      const s = document.createElement("script");
+      s.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js";
+      s.async = true;
+      s.onload = () => resolve(window.Hls || null);
+      s.onerror = () => resolve(null);
+      document.head.appendChild(s);
+    });
+    return hlsLoadPromise;
+  }
+
+  function stopCarPlayVideo(reportReason) {
+    destroyHls();
+    try { videoEl.pause(); } catch (_) {}
+    videoEl.removeAttribute("src");
+    videoEl.load();
+    videoLayer.classList.add("hidden");
+    showVideoNotice("");
+    if (reportReason && activeVideoUuid) {
+      sendVideoReport("stopped", reportReason, null);
+    }
+    activeVideoUuid = "";
+  }
+
+  async function handleVideoPlaybackCommand(cmd) {
+    if (cmd.action === "insert_item") {
+      destroyHls();
+      activeVideoUuid = cmd.uuid || "item-0";
+      videoTitle.textContent = cmd.title ? `CarPlay 视频 · ${cmd.title}` : "CarPlay 视频播放";
+      hideHud();
+      overlay.classList.add("hidden");
+      videoLayer.classList.remove("hidden");
+      showVideoNotice("");
+
+      if (cmd.is_tls_enabled) {
+        showVideoNotice("该视频来自 iPhone 本地加密文件（需 TLS-PSK），当前版本暂仅支持在线 HTTP/HTTPS 视频源");
+        sendVideoReport("stopped", "interrupted", "local_tls_psk_unsupported");
+        return;
+      }
+
+      const rawUrl = cmd.url || "";
+      const proxiedUrl = `/api/video/proxy?url=${encodeURIComponent(rawUrl)}`;
+      const isHls = /\.m3u8(\?|$)/i.test(rawUrl);
+      const startPos = Number(cmd.start_position || 0);
+
+      const startPlayback = () => {
+        if (startPos > 0.5 && Number.isFinite(videoEl.duration)) {
+          try { videoEl.currentTime = startPos; } catch (_) {}
+        }
+        videoEl.play().catch(() => {
+          showVideoNotice("浏览器拦截了自动播放，请点击画面播放按钮");
+        });
+      };
+
+      if (isHls && !videoEl.canPlayType("application/vnd.apple.mpegurl")) {
+        const HlsCtor = await ensureHlsJs();
+        if (HlsCtor && HlsCtor.isSupported()) {
+          activeHls = new HlsCtor({ enableWorker: true, lowLatencyMode: false });
+          activeHls.loadSource(proxiedUrl);
+          activeHls.attachMedia(videoEl);
+          activeHls.on(HlsCtor.Events.MANIFEST_PARSED, startPlayback);
+          activeHls.on(HlsCtor.Events.ERROR, (_, data) => {
+            if (data && data.fatal) {
+              showVideoNotice(`HLS 播放失败: ${data.details || data.type}`);
+              sendVideoReport("stopped", "interrupted", data.details || "hls_error");
+            }
+          });
+          sendVideoReport("loading");
+          return;
+        }
+      }
+
+      videoEl.src = proxiedUrl;
+      videoEl.onloadedmetadata = () => {
+        if (startPos > 0.5) {
+          try { videoEl.currentTime = startPos; } catch (_) {}
+        }
+        sendVideoReport(videoEl.paused ? "paused" : "playing");
+      };
+      videoEl.play().catch(() => {
+        showVideoNotice("浏览器拦截了自动播放，请点击画面播放按钮");
+      });
+      sendVideoReport("loading");
+    } else if (cmd.action === "set_rate") {
+      if (cmd.rate <= 0) {
+        videoEl.pause();
+      } else {
+        videoEl.playbackRate = cmd.rate;
+        videoEl.play().catch(() => {});
+      }
+    } else if (cmd.action === "seek") {
+      if (Number.isFinite(cmd.position)) {
+        try { videoEl.currentTime = cmd.position; } catch (_) {}
+      }
+    } else if (cmd.action === "remove_item" || cmd.action === "stop") {
+      stopCarPlayVideo(null);
+    } else if (cmd.action === "audio_only") {
+      if (cmd.enabled) {
+        videoLayer.classList.add("hidden");
+      } else if (activeVideoUuid) {
+        videoLayer.classList.remove("hidden");
+      }
+    }
+  }
+
+  btnCloseVideo.addEventListener("click", () => {
+    stopCarPlayVideo("user");
+  });
+
+  videoEl.addEventListener("playing", () => {
+    showVideoNotice("");
+    sendVideoReport("playing");
+  });
+  videoEl.addEventListener("pause", () => {
+    if (!videoEl.ended && activeVideoUuid) sendVideoReport("paused");
+  });
+  videoEl.addEventListener("seeked", () => {
+    sendVideoReport(videoEl.paused ? "paused" : "playing");
+  });
+  videoEl.addEventListener("ended", () => {
+    stopCarPlayVideo("ended");
+  });
+  videoEl.addEventListener("error", () => {
+    if (activeVideoUuid) {
+      showVideoNotice("视频加载或解码失败（可能受 DRM 保护或格式不受支持）");
+      sendVideoReport("stopped", "interrupted", "media_error");
+    }
+  });
+  videoEl.addEventListener("timeupdate", () => {
+    const now = performance.now();
+    if (activeVideoUuid && now - lastVideoReportMs >= 1000) {
+      lastVideoReportMs = now;
+      sendVideoReport(videoEl.paused ? "paused" : "playing");
+    }
   });
 
   // Compute exact rendered video rect inside object-fit: contain canvas so touch never drifts

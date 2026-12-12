@@ -11,6 +11,15 @@
     <!-- Canvas must never be focusable to prevent Tesla virtual keyboard popups -->
     <canvas id="carplay-canvas"></canvas>
 
+    <div id="video-layer" class="video-layer hidden">
+      <video id="carplay-video" playsinline controls autoplay></video>
+      <div id="video-bar">
+        <div class="pill" id="video-title">CarPlay 视频播放</div>
+        <button type="button" id="btn-close-video" class="btn secondary">返回 CarPlay</button>
+      </div>
+      <div id="video-notice" class="video-notice hidden"></div>
+    </div>
+
     <div id="idle-hint" class="idle-hint">
       <p>当前未收到 CarPlay 画面</p>
       <button type="button" id="btn-open-settings" class="btn small">打开设置 / 蓝牙配对</button>
@@ -37,6 +46,7 @@
             <div class="bt-btns">
               <button type="button" id="btn-scan" class="btn small">扫描附近 iPhone</button>
               <button type="button" id="btn-night" class="btn small secondary">日/夜切换</button>
+              <button type="button" id="btn-video-allow" class="btn small secondary">视频: P挡允许</button>
             </div>
           </div>
           <div class="hint-box">

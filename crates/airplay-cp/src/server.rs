@@ -8,9 +8,16 @@ use crate::ntp::NtpClockServer;
 use crate::pairing::{handle_auth_setup, AirPlayIdentity, PairSetup, PairVerify, PairingStore};
 use crate::rtsp::{build_rtsp_response, RtspRequest};
 use crate::screen_stream::{ScreenStreamServer, VideoBroadcast};
+use crate::video_playback::{
+    build_error_response, build_playback_info_response, build_playback_state_event,
+    build_set_video_playback_allowed, extract_seconds, parse_insert_play_queue_item,
+    unpack_stream130_command, VideoPlaybackCommand, VideoPlaybackState, VideoPlayerReport,
+    STREAM_TYPE_VIDEO_PLAYBACK, VIDEO_PLAYBACK_CLIENT_UUID,
+};
 use core_traits::MfiProvider;
 use plist::{Dictionary, Value};
 use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -21,6 +28,8 @@ const CT_PLIST: &str = "application/x-apple-binary-plist";
 const CT_PAIRING: &str = "application/pairing+tlv8";
 const CT_OCTET: &str = "application/octet-stream";
 
+static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(13001);
+
 /// Control commands pushed from the web gateway into the active AirPlay CarPlay session.
 #[derive(Debug, Clone)]
 pub enum AirPlayControlCommand {
@@ -28,6 +37,30 @@ pub enum AirPlayControlCommand {
     Touch(TouchEvent),
     SetNightMode(bool),
     UpdateDisplaySize { width: u32, height: u32 },
+    VideoPlayerReport(VideoPlayerReport),
+    SetVideoPlaybackAllowed(bool),
+}
+
+/// Outbound message on the reverse RTSP event channel (with optional `X-Apple-StreamID` for stream 130).
+struct EventChannelMsg {
+    stream_id: Option<u64>,
+    payload: Value,
+}
+
+impl EventChannelMsg {
+    fn session(payload: Value) -> Self {
+        Self {
+            stream_id: None,
+            payload,
+        }
+    }
+
+    fn stream(stream_id: u64, payload: Value) -> Self {
+        Self {
+            stream_id: Some(stream_id),
+            payload,
+        }
+    }
 }
 
 /// Callbacks emitted by the AirPlay TCP `:7000` server to update session state.
@@ -44,6 +77,8 @@ pub struct AirPlayRuntime {
     pub pairings: PairingStore,
     pub mfi: Arc<dyn MfiProvider>,
     pub video_tx: broadcast::Sender<VideoBroadcast>,
+    pub video_playback_tx: broadcast::Sender<VideoPlaybackCommand>,
+    pub video_playback_state: Arc<Mutex<VideoPlaybackState>>,
     pub event_tx: broadcast::Sender<AirPlaySessionEvent>,
     pub cmd_tx: broadcast::Sender<AirPlayControlCommand>,
 }
@@ -73,8 +108,9 @@ struct ActiveSession {
     cipher: Option<ControlCipher>,
     ntp: Option<NtpClockServer>,
     screen: Option<ScreenStreamServer>,
+    video_stream_id: Option<u64>,
     keepalive_task: Option<tokio::task::JoinHandle<()>>,
-    event_cmd_tx: Option<mpsc::Sender<Value>>,
+    event_cmd_tx: Option<mpsc::Sender<EventChannelMsg>>,
     event_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -107,6 +143,7 @@ async fn handle_control_connection(
         cipher: None,
         ntp: None,
         screen: None,
+        video_stream_id: None,
         keepalive_task: None,
         event_cmd_tx: None,
         event_task: None,
@@ -130,12 +167,12 @@ async fn handle_control_connection(
                         }
                         AirPlayControlCommand::ForceKeyframe => {
                             if let Some(tx) = &sess.event_cmd_tx {
-                                let _ = tx.try_send(force_keyframe_command());
+                                let _ = tx.try_send(EventChannelMsg::session(force_keyframe_command()));
                             }
                         }
                         AirPlayControlCommand::SetNightMode(night) => {
                             if let Some(tx) = &sess.event_cmd_tx {
-                                let _ = tx.try_send(night_mode_command(night));
+                                let _ = tx.try_send(EventChannelMsg::session(night_mode_command(night)));
                             }
                         }
                         AirPlayControlCommand::Touch(ev) => {
@@ -150,7 +187,34 @@ async fn handle_control_connection(
                                     first_touch_logged = true;
                                     info!(x = x.round() as u32, y = y.round() as u32, down, "AirPlay first HID touch report sent");
                                 }
-                                let _ = tx.try_send(hid_report_command(hid::TOUCH_HID_UID, report));
+                                let _ = tx.try_send(EventChannelMsg::session(hid_report_command(hid::TOUCH_HID_UID, report)));
+                            }
+                        }
+                        AirPlayControlCommand::VideoPlayerReport(report) => {
+                            let (st_snapshot, stream_id) = {
+                                let mut st = rt.video_playback_state.lock().await;
+                                st.apply_report(&report);
+                                (st.clone(), sess.video_stream_id.or(st.stream_id))
+                            };
+                            if let (Some(tx), Some(sid)) = (&sess.event_cmd_tx, stream_id) {
+                                let ev_plist = build_playback_state_event(
+                                    &st_snapshot,
+                                    &report.state,
+                                    report.reason.as_deref(),
+                                );
+                                let _ = tx.try_send(EventChannelMsg::stream(sid, ev_plist));
+                            }
+                        }
+                        AirPlayControlCommand::SetVideoPlaybackAllowed(allowed) => {
+                            {
+                                let mut st = rt.video_playback_state.lock().await;
+                                st.allowed = allowed;
+                            }
+                            if let Some(tx) = &sess.event_cmd_tx {
+                                info!(allowed, "sending setVideoPlaybackAllowed to iPhone");
+                                let _ = tx.try_send(EventChannelMsg::session(
+                                    build_set_video_playback_allowed(allowed),
+                                ));
                             }
                         }
                     }
@@ -215,7 +279,27 @@ async fn dispatch_request(
             build_rtsp_response(req, 200, None, &[])
         }
         "TEARDOWN" => {
+            if let Ok(Value::Dictionary(dict)) = decode_bplist(&req.body) {
+                if let Some(Value::Array(streams)) = dict.get("streams") {
+                    for s in streams {
+                        let stype = s
+                            .as_dictionary()
+                            .and_then(|d| d.get("type"))
+                            .and_then(|v| v.as_signed_integer())
+                            .unwrap_or(-1);
+                        if stype == STREAM_TYPE_MAIN_SCREEN {
+                            sess.screen = None;
+                        } else if stype == STREAM_TYPE_VIDEO_PLAYBACK {
+                            sess.video_stream_id = None;
+                            let _ = rt.video_playback_tx.send(VideoPlaybackCommand::Stop);
+                        }
+                    }
+                    return build_rtsp_response(req, 200, None, &[]);
+                }
+            }
             sess.screen = None;
+            sess.video_stream_id = None;
+            let _ = rt.video_playback_tx.send(VideoPlaybackCommand::Stop);
             build_rtsp_response(req, 200, None, &[])
         }
         "SETUP" => handle_setup(req, peer, sess, rt).await,
@@ -238,11 +322,7 @@ async fn dispatch_request(
             build_rtsp_response(req, 200, Some(CT_PLIST), &body)
         }
         _ if req.method == "POST" && path.ends_with("/command") => {
-            if let Ok(Value::Dictionary(dict)) = decode_bplist(&req.body) {
-                let cmd_type = dict.get("type").and_then(|v| v.as_string()).unwrap_or("unknown");
-                info!(cmd_type, "AirPlay iPhone POST /command");
-            }
-            build_rtsp_response(req, 200, None, &[])
+            handle_post_command(req, sess, rt).await
         }
         _ => build_rtsp_response(req, 200, None, &[]),
     }
@@ -287,6 +367,35 @@ async fn handle_setup(
                         info!(data_port = port, conn_id, "AirPlay main screen stream ready");
                     }
                 }
+            } else if stype == STREAM_TYPE_VIDEO_PLAYBACK {
+                let client_type_uuid = sdict
+                    .get("clientTypeUUID")
+                    .and_then(|v| v.as_string())
+                    .unwrap_or("");
+                let client_uuid = sdict
+                    .get("clientUUID")
+                    .and_then(|v| v.as_string())
+                    .unwrap_or("");
+                let stream_id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+                sess.video_stream_id = Some(stream_id);
+                {
+                    let mut st = rt.video_playback_state.lock().await;
+                    st.stream_id = Some(stream_id);
+                }
+                let mut out_s = Dictionary::new();
+                out_s.insert(
+                    "type".into(),
+                    Value::Integer(STREAM_TYPE_VIDEO_PLAYBACK.into()),
+                );
+                out_s.insert("streamID".into(), Value::Integer((stream_id as i64).into()));
+                resp_streams.push(Value::Dictionary(out_s));
+                info!(
+                    stream_id,
+                    client_type_uuid,
+                    client_uuid,
+                    expected_video_uuid = VIDEO_PLAYBACK_CLIENT_UUID,
+                    "AirPlay CarPlay Video PlaybackV2 stream (type 130) ready"
+                );
             }
         }
         let mut resp = Dictionary::new();
@@ -338,6 +447,19 @@ async fn handle_setup(
     }
 
     let cfg = rt.config.lock().await;
+    let proposed: Vec<String> = dict
+        .get("features")
+        .or_else(|| dict.get("proposedFeatures"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_string().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let setup_keys: Vec<&str> = dict.keys().map(|k| k.as_str()).collect();
+    info!(?setup_keys, ?proposed, "AirPlay initial SETUP received");
+
     let mut features = vec![
         Value::String("iAPChannel".into()),
         Value::String("viewAreas".into()),
@@ -345,16 +467,180 @@ async fn handle_setup(
     if cfg.hevc {
         features.push(Value::String("hevc".into()));
     }
+    // CRITICAL: Only echo `videoPlayback` when the iPhone actually proposed it; echoing unproposed
+    // causes older iOS Activate to fail with -6735.
+    if cfg.video_playback && proposed.iter().any(|f| f == "videoPlayback") {
+        info!("negotiated CarPlay videoPlayback feature with iPhone!");
+        features.push(Value::String("videoPlayback".into()));
+    }
     resp.insert("enabledFeatures".into(), Value::Array(features));
 
     let body = encode_bplist(&Value::Dictionary(resp));
     build_rtsp_response(req, 200, Some(CT_PLIST), &body)
 }
 
+async fn handle_post_command(
+    req: &RtspRequest,
+    sess: &mut ActiveSession,
+    rt: &Arc<AirPlayRuntime>,
+) -> Vec<u8> {
+    let Ok(Value::Dictionary(dict)) = decode_bplist(&req.body) else {
+        return build_rtsp_response(req, 200, None, &[]);
+    };
+
+    let stream_id_hdr = req
+        .headers
+        .get("x-apple-streamid")
+        .and_then(|s| s.parse::<u64>().ok());
+
+    let is_stream130 = stream_id_hdr.is_some()
+        || (sess.video_stream_id.is_some()
+            && dict
+                .get("params")
+                .and_then(|v| v.as_dictionary())
+                .and_then(|p| p.get("data"))
+                .is_some());
+
+    if is_stream130 {
+        if let Some((msg_id, inner)) = unpack_stream130_command(&dict) {
+            let inner_type = inner
+                .get("type")
+                .and_then(|v| v.as_string())
+                .unwrap_or("unknown");
+            let inner_keys: Vec<&str> = inner.keys().map(|k| k.as_str()).collect();
+            info!(
+                stream_id = ?stream_id_hdr,
+                inner_type,
+                ?inner_keys,
+                "CarPlay Video stream-130 command"
+            );
+
+            match inner_type {
+                "insertPlayQueueItem" => {
+                    if let Some(cmd) = parse_insert_play_queue_item(&inner) {
+                        if let VideoPlaybackCommand::InsertItem {
+                            ref uuid,
+                            ref url,
+                            start_position,
+                            is_tls_enabled,
+                            audio_only,
+                            ..
+                        } = cmd
+                        {
+                            info!(
+                                %uuid,
+                                %url,
+                                start_position,
+                                is_tls_enabled,
+                                audio_only,
+                                "CarPlay Video insertPlayQueueItem"
+                            );
+                            let mut st = rt.video_playback_state.lock().await;
+                            st.item_uuid = uuid.clone();
+                            st.url = url.clone();
+                            st.position = start_position;
+                            st.state = "loading".to_string();
+                            st.ready_to_play = false;
+                        }
+                        let _ = rt.video_playback_tx.send(cmd);
+                    } else {
+                        warn!("insertPlayQueueItem missing item/Content-Location");
+                    }
+                    return build_rtsp_response(req, 200, None, &[]);
+                }
+                "removePlayQueueItem" => {
+                    let uuid = inner
+                        .get("item")
+                        .and_then(|v| v.as_dictionary())
+                        .and_then(|d| d.get("uuid"))
+                        .or_else(|| inner.get("uuid"))
+                        .and_then(|v| v.as_string())
+                        .unwrap_or("")
+                        .to_string();
+                    let _ = rt
+                        .video_playback_tx
+                        .send(VideoPlaybackCommand::RemoveItem { uuid });
+                    return build_rtsp_response(req, 200, None, &[]);
+                }
+                "setRate" => {
+                    let rate = inner
+                        .get("rate")
+                        .or_else(|| inner.get("value"))
+                        .and_then(extract_seconds)
+                        .unwrap_or(1.0);
+                    {
+                        let mut st = rt.video_playback_state.lock().await;
+                        st.rate = rate;
+                        st.state = if rate > 0.0 { "playing" } else { "paused" }.to_string();
+                    }
+                    let _ = rt
+                        .video_playback_tx
+                        .send(VideoPlaybackCommand::SetRate { rate });
+                    return build_rtsp_response(req, 200, None, &[]);
+                }
+                "seek" => {
+                    let position = inner
+                        .get("position")
+                        .or_else(|| inner.get("time"))
+                        .and_then(extract_seconds)
+                        .unwrap_or(0.0);
+                    {
+                        let mut st = rt.video_playback_state.lock().await;
+                        st.position = position;
+                    }
+                    let _ = rt
+                        .video_playback_tx
+                        .send(VideoPlaybackCommand::Seek { position });
+                    return build_rtsp_response(req, 200, None, &[]);
+                }
+                "stop" => {
+                    {
+                        let mut st = rt.video_playback_state.lock().await;
+                        st.state = "stopped".to_string();
+                        st.rate = 0.0;
+                    }
+                    let _ = rt.video_playback_tx.send(VideoPlaybackCommand::Stop);
+                    return build_rtsp_response(req, 200, None, &[]);
+                }
+                "playbackInfo" => {
+                    let st = rt.video_playback_state.lock().await.clone();
+                    let reply = build_playback_info_response(msg_id.as_deref(), &st);
+                    let body = encode_bplist(&reply);
+                    return build_rtsp_response(req, 200, Some(CT_PLIST), &body);
+                }
+                "streamingKey" | "authorizeItem" => {
+                    warn!(
+                        inner_type,
+                        "DRM FairPlay content is unsupported on non-Apple receivers; returning fast error"
+                    );
+                    let reply = build_error_response(msg_id.as_deref(), "NSOSStatusErrorDomain", -6709);
+                    let body = encode_bplist(&reply);
+                    return build_rtsp_response(req, 200, Some(CT_PLIST), &body);
+                }
+                _ => {
+                    return build_rtsp_response(req, 200, None, &[]);
+                }
+            }
+        }
+    }
+
+    let cmd_type = dict
+        .get("type")
+        .and_then(|v| v.as_string())
+        .unwrap_or("unknown");
+    info!(cmd_type, "AirPlay iPhone POST /command");
+    if cmd_type == "changeVideoPlaybackToAudioOnly" {
+        let _ = rt
+            .video_playback_tx
+            .send(VideoPlaybackCommand::AudioOnly { enabled: true });
+    }
+    build_rtsp_response(req, 200, None, &[])
+}
+
 async fn start_event_channel(
     shared_secret: Option<[u8; 32]>,
-) -> (u16, mpsc::Sender<Value>, tokio::task::JoinHandle<()>) {
-    let (tx, mut rx) = mpsc::channel::<Value>(64);
+) -> (u16, mpsc::Sender<EventChannelMsg>, tokio::task::JoinHandle<()>) {
+    let (tx, mut rx) = mpsc::channel::<EventChannelMsg>(64);
     let listener = TcpListener::bind("0.0.0.0:0")
         .await
         .expect("bind event port");
@@ -380,11 +666,15 @@ async fn start_event_channel(
 
         loop {
             tokio::select! {
-                Some(cmd_plist) = rx.recv() => {
+                Some(ev_msg) = rx.recv() => {
                     cseq += 1;
-                    let body = encode_bplist(&cmd_plist);
+                    let body = encode_bplist(&ev_msg.payload);
+                    let stream_hdr = match ev_msg.stream_id {
+                        Some(sid) => format!("X-Apple-StreamID: {sid}\r\n"),
+                        None => String::new(),
+                    };
                     let head = format!(
-                        "POST /command RTSP/1.0\r\nContent-Type: {CT_PLIST}\r\nContent-Length: {}\r\nCSeq: {cseq}\r\n\r\n",
+                        "POST /command RTSP/1.0\r\nContent-Type: {CT_PLIST}\r\n{stream_hdr}Content-Length: {}\r\nCSeq: {cseq}\r\n\r\n",
                         body.len()
                     );
                     let mut wire = head.into_bytes();

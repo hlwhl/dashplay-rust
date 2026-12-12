@@ -4,6 +4,7 @@ use airplay_cp::info_plist::AirPlayServerConfig;
 use airplay_cp::pairing::{AirPlayIdentity, PairingStore};
 use airplay_cp::server::{run_airplay_server, AirPlayRuntime, AirPlaySessionEvent};
 use airplay_cp::session::SessionCoordinator;
+use airplay_cp::video_playback::VideoPlaybackState;
 use anyhow::Result;
 use board_hal::f50_bluetooth::{setup_private_bluez, start_f50_bluetooth};
 use board_hal::{DevHostBoard, ZteF50Board, F50_BLUEZ_ROOT};
@@ -363,6 +364,8 @@ async fn main() -> Result<()> {
     };
 
     let (video_tx, _) = broadcast::channel(16);
+    let (video_playback_tx, _) = broadcast::channel(32);
+    let video_playback_state = Arc::new(AsyncMutex::new(VideoPlaybackState::default()));
     let (airplay_event_tx, mut airplay_event_rx) = broadcast::channel(32);
     let (airplay_cmd_tx, _) = broadcast::channel(128);
 
@@ -386,6 +389,8 @@ async fn main() -> Result<()> {
         pairings,
         mfi: mfi.clone(),
         video_tx: video_tx.clone(),
+        video_playback_tx: video_playback_tx.clone(),
+        video_playback_state,
         event_tx: airplay_event_tx,
         cmd_tx: airplay_cmd_tx.clone(),
     });
@@ -452,6 +457,7 @@ async fn main() -> Result<()> {
         ca_cert_pem: Mutex::new(ca_cert_pem),
         wifi_info: Mutex::new(wifi_info),
         video_tx,
+        video_playback_tx,
         airplay_cmd_tx,
     });
 
