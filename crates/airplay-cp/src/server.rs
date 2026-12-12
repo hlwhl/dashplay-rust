@@ -377,8 +377,9 @@ async fn handle_setup(
                     .and_then(|v| v.as_string())
                     .unwrap_or("");
                 let stream_id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
-                sess.video_stream_id = Some(stream_id);
-                {
+                let is_video_rc = client_type_uuid.eq_ignore_ascii_case(VIDEO_PLAYBACK_CLIENT_UUID);
+                if is_video_rc {
+                    sess.video_stream_id = Some(stream_id);
                     let mut st = rt.video_playback_state.lock().await;
                     st.stream_id = Some(stream_id);
                 }
@@ -391,10 +392,10 @@ async fn handle_setup(
                 resp_streams.push(Value::Dictionary(out_s));
                 info!(
                     stream_id,
+                    is_video_rc,
                     client_type_uuid,
                     client_uuid,
-                    expected_video_uuid = VIDEO_PLAYBACK_CLIENT_UUID,
-                    "AirPlay CarPlay Video PlaybackV2 stream (type 130) ready"
+                    "AirPlay stream type 130 ready"
                 );
             }
         }
@@ -628,7 +629,11 @@ async fn handle_post_command(
         .get("type")
         .and_then(|v| v.as_string())
         .unwrap_or("unknown");
-    info!(cmd_type, "AirPlay iPhone POST /command");
+    if cmd_type == "modesChanged" {
+        debug!(cmd_type, "AirPlay iPhone POST /command");
+    } else {
+        info!(cmd_type, payload = ?dict, "AirPlay iPhone POST /command");
+    }
     if cmd_type == "changeVideoPlaybackToAudioOnly" {
         let _ = rt
             .video_playback_tx

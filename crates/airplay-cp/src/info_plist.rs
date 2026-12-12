@@ -8,6 +8,20 @@ pub const STREAM_TYPE_MAIN_SCREEN: i64 = 110;
 const CARPLAY_FEATURES: u64 = 0x615653aee2;
 const CARPLAY_AUDIO_FEATURES: u64 = 0x10004540a00;
 const CARPLAY_FEATURES_NO_AUDIO: u64 = CARPLAY_FEATURES & !CARPLAY_AUDIO_FEATURES;
+/// AirPlay Video (bit 0) | SupportsAirPlayVideoV2 (bit 49)
+const AIRPLAY_VIDEO_V2_FEATURES: u64 = (1u64 << 0) | (1u64 << 49);
+
+pub fn compute_features_bitmask(cfg: &AirPlayServerConfig) -> u64 {
+    let mut f = if cfg.disable_audio_output {
+        CARPLAY_FEATURES_NO_AUDIO
+    } else {
+        CARPLAY_FEATURES
+    };
+    if cfg.video_playback {
+        f |= AIRPLAY_VIDEO_V2_FEATURES;
+    }
+    f
+}
 
 #[derive(Debug, Clone)]
 pub struct AirPlayServerConfig {
@@ -60,11 +74,7 @@ pub fn decode_bplist(data: &[u8]) -> Result<Value, plist::Error> {
 
 /// Builds the complete `/info` binary plist response expected by iOS CarPlay.
 pub fn build_info_plist(cfg: &AirPlayServerConfig) -> Value {
-    let features = if cfg.disable_audio_output {
-        CARPLAY_FEATURES_NO_AUDIO
-    } else {
-        CARPLAY_FEATURES
-    };
+    let features = compute_features_bitmask(cfg);
 
     let height_physical_mm =
         ((cfg.width_physical_mm as f64) * (cfg.height_pixels as f64) / (cfg.width_pixels.max(1) as f64))

@@ -1,4 +1,4 @@
-use crate::info_plist::AirPlayServerConfig;
+use crate::info_plist::{compute_features_bitmask, AirPlayServerConfig};
 use crate::pairing::AirPlayIdentity;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -134,9 +134,12 @@ pub fn build_airplay_mdns_response(
     push_rr(&mut pkt, &instance, 33, 0x8001, 120, &srv_rdata);
 
     // 3. TXT <instance>
+    let feats = compute_features_bitmask(cfg);
+    let feats_lo = (feats & 0xffff_ffff) as u32;
+    let feats_hi = (feats >> 32) as u32;
     let txt_pairs = [
         format!("deviceid={}", cfg.device_id),
-        "features=0x44540380,0x61".to_string(),
+        format!("features=0x{feats_lo:x},0x{feats_hi:x}"),
         "flags=0x4".to_string(),
         format!("model={}", cfg.model),
         format!("srcvers={}", cfg.source_version),
