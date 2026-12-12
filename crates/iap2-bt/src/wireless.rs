@@ -258,6 +258,7 @@ where
                 csm_buf.extend_from_slice(&pkt.payload);
                 for frame in CsmFrame::decode_all(&mut csm_buf) {
                     if let Some(reply) = handle_csm_frame(&frame, &info, mfi.as_ref())? {
+                        let finish_soon = reply.message_id == MSG_CARPLAY_START_SESSION;
                         local_seq = local_seq.wrapping_add(1);
                         let data_pkt = LinkPacket {
                             control: CONTROL_ACK,
@@ -268,6 +269,12 @@ where
                         };
                         stream.write_all(&data_pkt.encode()).await?;
                         stream.flush().await?;
+                        if finish_soon {
+                            // Give iPhone 3 seconds to ACK 0x4301 and hand off cleanly to 5 GHz Wi-Fi AirPlay
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            info!("iAP2 CarPlayStartSession delivered; releasing Bluetooth bootstrap link");
+                            return Ok(());
+                        }
                     }
                 }
             }

@@ -17,6 +17,50 @@ pub struct EncodedVideoFrame {
     pub payload: Bytes,
 }
 
+/// Inspect either AVCC (4-byte BE length-prefixed) or Annex-B NAL units to determine whether
+/// an H.264/H.265 access unit contains an IDR keyframe (or SPS/VPS).
+pub fn is_video_keyframe(codec: VideoCodec, data: &[u8]) -> bool {
+    if data.len() >= 4 && data[..4] == [0, 0, 0, 1] {
+        return is_annex_b_keyframe(codec, data);
+    }
+    let mut offset = 0;
+    let mut parsed_any = false;
+    while offset + 4 <= data.len() {
+        let len = u32::from_be_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ]) as usize;
+        offset += 4;
+        if len == 0 || len > data.len() - offset {
+            break;
+        }
+        parsed_any = true;
+        let nal_byte = data[offset];
+        match codec {
+            VideoCodec::H264 => {
+                let nal_type = nal_byte & 0x1F;
+                if nal_type == 5 || nal_type == 7 {
+                    return true;
+                }
+            }
+            VideoCodec::H265 => {
+                let nal_type = (nal_byte >> 1) & 0x3F;
+                if matches!(nal_type, 19 | 20 | 32 | 33) {
+                    return true;
+                }
+            }
+        }
+        offset += len;
+    }
+    if parsed_any {
+        false
+    } else {
+        is_annex_b_keyframe(codec, data)
+    }
+}
+
 /// Inspect Annex-B NAL units to determine whether an H.264/H.265 access unit contains an IDR keyframe
 /// (or SPS/VPS parameter sets needed to bootstrap WebCodecs after a disconnect/fullscreen reload).
 pub fn is_annex_b_keyframe(codec: VideoCodec, data: &[u8]) -> bool {

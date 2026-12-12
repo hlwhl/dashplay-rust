@@ -44,6 +44,7 @@ pub struct GatewayState {
     pub last_thermal: Mutex<ThermalStatus>,
     pub last_viewport: Mutex<Option<ViewportSize>>,
     pub last_codec_config: Mutex<Option<(VideoCodec, bytes::Bytes)>>,
+    pub last_keyframe: Mutex<Option<airplay_cp::video::EncodedVideoFrame>>,
     pub ca_cert_pem: Mutex<Vec<u8>>,
     pub wifi_info: Mutex<WirelessCarPlayInfo>,
     pub video_tx: broadcast::Sender<VideoBroadcast>,
@@ -56,6 +57,7 @@ enum ClientMessage {
     Viewport(ViewportSize),
     Touch(TouchEvent),
     NightMode { night: bool },
+    RequestKeyframe,
     FullscreenIntent,
     Ping,
 }
@@ -384,6 +386,21 @@ fn pack_codec_config(codec: VideoCodec, data: &[u8]) -> Vec<u8> {
     pkt
 }
 
+fn pack_video_frame(frame: &airplay_cp::video::EncodedVideoFrame) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(9 + frame.payload.len());
+    let mut flags: u8 = 0;
+    if frame.is_keyframe {
+        flags |= 0x01;
+    }
+    if frame.codec == VideoCodec::H265 {
+        flags |= 0x02;
+    }
+    packet.push(flags);
+    packet.extend_from_slice(&frame.timestamp_us.to_le_bytes());
+    packet.extend_from_slice(&frame.payload);
+    packet
+}
+
 async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
     let should_force_kf = {
         let mut coord = state.session.lock().unwrap();
@@ -408,15 +425,25 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
         let _ = ws_tx.send(Message::Text(text.into())).await;
     }
 
+    // Immediately push cached avcC/hvcC config + latest IDR keyframe so newly attached / fullscreen-reloaded
+    // browser tabs render CarPlay instantly even when the screen is static!
     let cached_cfg = state.last_codec_config.lock().unwrap().clone();
+    let cached_kf = state.last_keyframe.lock().unwrap().clone();
+    let mut lag_gate = LagGate::new();
     if let Some((codec, data)) = cached_cfg {
         let _ = ws_tx
             .send(Message::Binary(pack_codec_config(codec, &data).into()))
             .await;
+        if let Some(kf) = cached_kf {
+            if lag_gate.accept(&kf) {
+                let _ = ws_tx
+                    .send(Message::Binary(pack_video_frame(&kf).into()))
+                    .await;
+            }
+        }
     }
 
     let mut video_rx = state.video_tx.subscribe();
-    let mut lag_gate = LagGate::new();
     let state_for_send = state.clone();
 
     let send_task = tokio::spawn(async move {
@@ -431,21 +458,13 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
                     }
                 }
                 Ok(VideoBroadcast::Frame(frame)) => {
+                    if frame.is_keyframe {
+                        *state_for_send.last_keyframe.lock().unwrap() = Some(frame.clone());
+                    }
                     if !lag_gate.accept(&frame) {
                         continue;
                     }
-                    let mut packet = Vec::with_capacity(9 + frame.payload.len());
-                    let mut flags: u8 = 0;
-                    if frame.is_keyframe {
-                        flags |= 0x01;
-                    }
-                    if frame.codec == VideoCodec::H265 {
-                        flags |= 0x02;
-                    }
-                    packet.push(flags);
-                    packet.extend_from_slice(&frame.timestamp_us.to_le_bytes());
-                    packet.extend_from_slice(&frame.payload);
-
+                    let packet = pack_video_frame(&frame);
                     if ws_tx.send(Message::Binary(packet.into())).await.is_err() {
                         break;
                     }
@@ -476,6 +495,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
                     let _ = state
                         .airplay_cmd_tx
                         .send(AirPlayControlCommand::SetNightMode(night));
+                }
+                Ok(ClientMessage::RequestKeyframe) => {
+                    let _ = state
+                        .airplay_cmd_tx
+                        .send(AirPlayControlCommand::ForceKeyframe);
                 }
                 Ok(ClientMessage::FullscreenIntent) => {
                     info!("received Tesla fullscreen redirect intent; holding session alive");

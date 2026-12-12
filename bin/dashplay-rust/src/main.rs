@@ -433,6 +433,7 @@ async fn main() -> Result<()> {
         }),
         last_viewport: Mutex::new(None),
         last_codec_config: Mutex::new(None),
+        last_keyframe: Mutex::new(None),
         ca_cert_pem: Mutex::new(ca_cert_pem),
         wifi_info: Mutex::new(wifi_info),
         video_tx,
@@ -452,6 +453,7 @@ async fn main() -> Result<()> {
                 }
                 AirPlaySessionEvent::Disconnected => {
                     *ev_state.last_codec_config.lock().unwrap() = None;
+                    *ev_state.last_keyframe.lock().unwrap() = None;
                 }
             }
         }

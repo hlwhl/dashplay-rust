@@ -223,6 +223,13 @@ async fn dispatch_request(
             let body = encode_bplist(&plist_val);
             build_rtsp_response(req, 200, Some(CT_PLIST), &body)
         }
+        _ if req.method == "POST" && path.ends_with("/command") => {
+            if let Ok(Value::Dictionary(dict)) = decode_bplist(&req.body) {
+                let cmd_type = dict.get("type").and_then(|v| v.as_string()).unwrap_or("unknown");
+                info!(cmd_type, "AirPlay iPhone POST /command");
+            }
+            build_rtsp_response(req, 200, None, &[])
+        }
         _ => build_rtsp_response(req, 200, None, &[]),
     }
 }

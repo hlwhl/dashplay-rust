@@ -80,30 +80,44 @@
     }
   }
 
+  function avcCodecFromDescription(desc) {
+    if (desc && desc.byteLength >= 4) {
+      const h = (b) => b.toString(16).padStart(2, "0");
+      return `avc1.${h(desc[1])}${h(desc[2])}${h(desc[3])}`;
+    }
+    return "avc1.640028";
+  }
+
   function configureDecoder(isH265, descriptionBytes) {
     if (!("VideoDecoder" in window)) {
-      overlayMsg.textContent = "当前页面不是安全上下文（请使用 HTTPS 域名或 :18443）或浏览器不支持 WebCodecs";
+      overlayMsg.textContent = "当前页面不是安全上下文（请使用 HTTPS 域名或 :18443 端口访问以启用 WebCodecs）";
       return null;
     }
     if (decoder) {
       try { decoder.close(); } catch (_) {}
       decoder = null;
     }
-    const codec = isH265 ? "hev1.1.6.L93.B0" : "avc1.640028";
+    const codec = isH265 ? "hev1.1.6.L93.B0" : avcCodecFromDescription(descriptionBytes);
     decoder = new VideoDecoder({
       output(frame) {
         hasVideoFrame = true;
         idleHint.classList.add("hidden");
         setOverlayVisible(false);
         statusPill.textContent = "CarPlay 运行中";
+        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+          canvas.width = frame.displayWidth;
+          canvas.height = frame.displayHeight;
+        }
         ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
         frame.close();
       },
       error(err) {
         console.error("WebCodecs error:", err);
+        overlayMsg.textContent = `视频解码错误: ${err && err.message ? err.message : err}`;
         awaitingKeyFrame = true;
         try { decoder.close(); } catch (_) {}
         decoder = null;
+        sendJson({ type: "request_keyframe" });
       },
     });
     const cfg = { codec, optimizeForLatency: true };
@@ -112,6 +126,7 @@
     }
     decoder.configure(cfg);
     awaitingKeyFrame = true;
+    sendJson({ type: "request_keyframe" });
     return decoder;
   }
 

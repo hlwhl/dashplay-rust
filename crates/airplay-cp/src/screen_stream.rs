@@ -1,5 +1,5 @@
 use crate::crypto::{chacha_open, nonce64};
-use crate::video::{is_annex_b_keyframe, EncodedVideoFrame, VideoCodec};
+use crate::video::{is_video_keyframe, EncodedVideoFrame, VideoCodec};
 use bytes::Bytes;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
@@ -12,6 +12,7 @@ const HEADER_LEN: usize = 128;
 const OPCODE_OFFSET: usize = 4;
 const OP_VIDEO_FRAME: u8 = 0;
 const OP_VIDEO_CONFIG: u8 = 1;
+const OP_HEARTBEAT: u8 = 2;
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const PACKET_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -126,7 +127,7 @@ async fn run_stream(
                 });
             }
             OP_VIDEO_FRAME => {
-                let mut plain = if body.len() >= 16 {
+                let plain = if body.len() >= 16 {
                     let decrypted = chacha_open(&key, &nonce64(frame_counter), &body, &header)
                         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
                     frame_counter += 1;
@@ -134,13 +135,14 @@ async fn run_stream(
                 } else {
                     body
                 };
-                length_prefixed_to_annex_b(&mut plain);
-                let is_keyframe = is_annex_b_keyframe(active_codec, &plain);
-                if frame_counter == 1 {
-                    debug!(
+                // Keep native AVCC (4-byte BE length-prefixed) for WebCodecs with `description: avcC/hvcC`!
+                let is_keyframe = is_video_keyframe(active_codec, &plain);
+                if frame_counter <= 3 || frame_counter % 120 == 0 {
+                    info!(
+                        frame = frame_counter,
                         bytes = plain.len(),
                         is_keyframe,
-                        "AirPlay first decrypted video frame"
+                        "AirPlay decrypted video frame (AVCC)"
                     );
                 }
                 let timestamp_us = SystemTime::now()
@@ -153,6 +155,9 @@ async fn run_stream(
                     is_keyframe,
                     payload: Bytes::from(plain),
                 }));
+            }
+            OP_HEARTBEAT => {
+                // 1 Hz AirPlay screen keepalive heartbeat; ignore silently.
             }
             op => {
                 debug!(op, body_size, "ignored unknown screen stream opcode");
