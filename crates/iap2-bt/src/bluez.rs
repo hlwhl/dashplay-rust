@@ -1,4 +1,6 @@
-use crate::wireless::{run_wireless_iap2_session, WirelessCarPlayInfo};
+#[cfg(target_os = "linux")]
+use crate::wireless::run_wireless_iap2_session;
+use crate::wireless::WirelessCarPlayInfo;
 use anyhow::Result;
 use core_traits::MfiProvider;
 use serde::{Deserialize, Serialize};

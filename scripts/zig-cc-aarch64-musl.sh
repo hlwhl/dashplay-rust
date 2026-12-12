@@ -1,8 +1,7 @@
 #!/bin/sh
-args=""
 for a in "$@"; do
   case "$a" in
-    --target=*) ;;
+    --target=*|-Wl,--fix-cortex-a53-843419|--fix-cortex-a53-843419) ;;
     *) set -- "$@" "$a" ;;
   esac
   shift
