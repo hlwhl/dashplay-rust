@@ -234,26 +234,44 @@
       }
       btInfo.textContent = `适配器 ${bt.address || "-"} | Powered=${bt.powered} | 扫描中=${bt.discovering}`;
       btList.innerHTML = "";
-      for (const dev of bt.devices || []) {
+      const devs = bt.devices || [];
+      if (devs.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "meta";
+        empty.textContent = bt.discovering
+          ? "正在搜索附近经典蓝牙设备… 请确认 iPhone 正停留在「设置 → 蓝牙」页面。"
+          : "暂无已配对或发现的设备。请打开 iPhone「设置 → 蓝牙」后点击上方「扫描附近 iPhone」，或在 iPhone 上直接点 DashPlay-Rust。";
+        btList.appendChild(empty);
+      }
+      for (const dev of devs) {
         const row = document.createElement("div");
         row.className = "bt-row";
-        const label = document.createElement("span");
-        label.textContent = `${dev.name} (${dev.address}) ${dev.paired ? "[已配对]" : ""}`;
+        const infoBox = document.createElement("div");
+        const nameEl = document.createElement("div");
+        nameEl.className = "bt-name";
+        nameEl.textContent = `${dev.name}${dev.paired ? " · 已配对" : ""}`;
+        const macEl = document.createElement("div");
+        macEl.className = "bt-mac";
+        macEl.textContent = dev.address;
+        infoBox.appendChild(nameEl);
+        infoBox.appendChild(macEl);
+
         const act = document.createElement("button");
         act.type = "button";
         act.className = "btn small";
         act.textContent = dev.paired ? "连接 CarPlay" : "配对";
         act.onclick = async () => {
           act.disabled = true;
+          act.textContent = dev.paired ? "正在邀请..." : "请在 iPhone 确认...";
           const endpoint = dev.paired ? "/api/bluetooth/invite" : "/api/bluetooth/pair";
           await fetch(endpoint, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ address: dev.address }),
           });
-          setTimeout(() => { act.disabled = false; refreshBluetooth(); }, 1200);
+          setTimeout(() => { act.disabled = false; refreshBluetooth(); }, 2000);
         };
-        row.appendChild(label);
+        row.appendChild(infoBox);
         row.appendChild(act);
         btList.appendChild(row);
       }

@@ -194,7 +194,7 @@ mod linux_impl {
             .ok_or_else(|| anyhow::anyhow!("no BlueZ adapter found"))?;
 
         let method = if enable {
-            // Also refresh Discoverable/Pairable so iPhone can see DashPlay-Rust directly in Settings -> Bluetooth
+            // Refresh Discoverable/Pairable so iPhone can also initiate pairing directly to DashPlay-Rust
             for (prop, val) in [
                 ("Discoverable", Value::from(true)),
                 ("Pairable", Value::from(true)),
@@ -209,6 +209,19 @@ mod linux_impl {
                     )
                     .await;
             }
+            // Scan Classic Bluetooth (BR/EDR) specifically so iPhones in Settings -> Bluetooth
+            // appear quickly with their real names instead of nameless random BLE beacons.
+            let mut filter: HashMap<&str, Value<'_>> = HashMap::new();
+            filter.insert("Transport", Value::from("bredr"));
+            let _ = conn
+                .call_method(
+                    Some("org.bluez"),
+                    adapter_path.as_str(),
+                    Some("org.bluez.Adapter1"),
+                    "SetDiscoveryFilter",
+                    &(filter,),
+                )
+                .await;
             "StartDiscovery"
         } else {
             "StopDiscovery"

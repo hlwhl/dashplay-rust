@@ -133,6 +133,28 @@ html, body, #stage {
   color: #cfe0ff;
 }
 
+.hint-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.32);
+  font-size: 12px;
+  line-height: 1.55;
+  color: #fde68a;
+}
+
+.bt-name {
+  font-weight: 600;
+  color: #f8fafc;
+}
+
+.bt-mac {
+  font-size: 11px;
+  color: #94a3b8;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
 .panel-section {
   margin-top: 16px;
   padding-top: 14px;
