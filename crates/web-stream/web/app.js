@@ -8,6 +8,8 @@
   const caveatEl = document.getElementById("fullscreen-caveat");
   const btnFullscreen = document.getElementById("btn-fullscreen");
   const btnBt = document.getElementById("btn-bt");
+  const btnOpenSettings = document.getElementById("btn-open-settings");
+  const idleHint = document.getElementById("idle-hint");
   const btnScan = document.getElementById("btn-scan");
   const btnNight = document.getElementById("btn-night");
   const btInfo = document.getElementById("bt-info");
@@ -24,6 +26,20 @@
   let fullscreenStrategy = null;
   let nightMode = false;
   let scanning = false;
+  let hasVideoFrame = false;
+
+  function setOverlayVisible(visible) {
+    if (visible) {
+      overlay.classList.remove("hidden");
+      btnBt.textContent = hasVideoFrame ? "返回画面" : "收起设置";
+      refreshStatus();
+      refreshBluetooth();
+      refreshTls();
+    } else {
+      overlay.classList.add("hidden");
+      btnBt.textContent = "设置 / 证书";
+    }
+  }
 
   function isAlreadyBorderless() {
     if (!window.screen || !window.screen.width) return false;
@@ -76,7 +92,9 @@
     const codec = isH265 ? "hev1.1.6.L93.B0" : "avc1.640028";
     decoder = new VideoDecoder({
       output(frame) {
-        overlay.classList.add("hidden");
+        hasVideoFrame = true;
+        idleHint.classList.add("hidden");
+        setOverlayVisible(false);
         statusPill.textContent = "CarPlay 运行中";
         ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
         frame.close();
@@ -297,10 +315,11 @@
   });
 
   btnBt.addEventListener("click", () => {
-    overlay.classList.toggle("hidden");
-    refreshStatus();
-    refreshBluetooth();
-    refreshTls();
+    setOverlayVisible(overlay.classList.contains("hidden"));
+  });
+
+  btnOpenSettings.addEventListener("click", () => {
+    setOverlayVisible(true);
   });
 
   btnScan.addEventListener("click", async () => {

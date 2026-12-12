@@ -30,6 +30,19 @@ html, body, #stage {
   touch-action: none;
 }
 
+.idle-hint {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: #9aa7bd;
+  font-size: 14px;
+  z-index: 5;
+}
+
 #hud {
   position: fixed;
   top: 12px;

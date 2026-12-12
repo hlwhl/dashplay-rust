@@ -11,11 +11,16 @@
     <!-- Canvas must never be focusable to prevent Tesla virtual keyboard popups -->
     <canvas id="carplay-canvas"></canvas>
 
+    <div id="idle-hint" class="idle-hint">
+      <p>当前未收到 CarPlay 画面</p>
+      <button type="button" id="btn-open-settings" class="btn small">打开设置 / 蓝牙配对</button>
+    </div>
+
     <div id="hud">
       <div class="pill" id="status-pill">正在连接盒子...</div>
       <div class="actions">
         <button type="button" id="btn-fullscreen" class="btn hidden">特斯拉全屏</button>
-        <button type="button" id="btn-bt" class="btn secondary">设置 / 证书</button>
+        <button type="button" id="btn-bt" class="btn secondary">收起设置</button>
       </div>
     </div>
 
