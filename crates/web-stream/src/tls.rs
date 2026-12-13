@@ -102,6 +102,34 @@ pub fn load_or_generate_tls(
     Ok((hot, cert_pem))
 }
 
+/// Wraps `tokio::net::TcpListener` to enforce `TCP_NODELAY` on every accepted HTTP/WS socket,
+/// preventing 40ms Nagle + Delayed-ACK micro-stutters on 60fps WebSocket video frames.
+pub struct NodelayTcpListener(pub TcpListener);
+
+impl axum::serve::Listener for NodelayTcpListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok((stream, addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    return (stream, addr);
+                }
+                Err(err) => {
+                    warn!(%err, "HTTP accept error; retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
 /// Serves an axum Router over HTTPS (HTTP/1.1 + WebSocket upgrades) using hot-reloadable `tokio-rustls`.
 pub async fn serve_https(
     bind_addr: SocketAddr,

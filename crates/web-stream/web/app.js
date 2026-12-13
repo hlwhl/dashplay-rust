@@ -1,6 +1,6 @@
 (() => {
   const canvas = document.getElementById("carplay-canvas");
-  const ctx = canvas.getContext("2d");
+  const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true }) || canvas.getContext("2d");
   const hud = document.getElementById("hud");
   const statusPill = document.getElementById("status-pill");
   const overlay = document.getElementById("overlay");
@@ -61,6 +61,38 @@
   let fpsFrameCount = 0;
   let fpsWindowStart = performance.now();
   let currentFps = 0;
+  let lastStatusW = 0;
+  let lastStatusH = 0;
+  let lastStatusAccel = "";
+  let pendingFrame = null;
+  let rafScheduled = false;
+  let recentDecodeErrors = 0;
+  let lastDecodeErrorMs = 0;
+
+  function renderPendingFrame() {
+    rafScheduled = false;
+    const frame = pendingFrame;
+    pendingFrame = null;
+    if (!frame) return;
+    try {
+      if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+        canvas.width = frame.displayWidth;
+        canvas.height = frame.displayHeight;
+      }
+      ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+    } finally {
+      frame.close();
+    }
+  }
+
+  function updateStatusPill(w, h, accel) {
+    const fpsSuffix = currentFps > 0 ? ` · ${currentFps}fps` : "";
+    const decTag = accel === "prefer-software" ? " · SW" : "";
+    statusPill.textContent = `CarPlay 运行中 (${w}×${h}${fpsSuffix}${decTag})`;
+    lastStatusW = w;
+    lastStatusH = h;
+    lastStatusAccel = accel;
+  }
 
   const isTeslaBrowser = /Tesla/i.test(navigator.userAgent || "");
 
@@ -237,8 +269,9 @@
         hasVideoFrame = true;
         lastFrameOutMs = Date.now();
         framesFedSinceOut = 0;
-        idleHint.classList.add("hidden");
         if (isFirstFrame) {
+          idleHint.classList.add("hidden");
+          overlayMsg.textContent = "CarPlay 已连接运行中";
           applyNightMode();
           if (!overlay.classList.contains("hidden") && !window.__userOpenedSettings) {
             setOverlayVisible(false);
@@ -248,20 +281,29 @@
         }
         fpsFrameCount++;
         const now = performance.now();
+        let shouldRefreshPill =
+          isFirstFrame ||
+          frame.displayWidth !== lastStatusW ||
+          frame.displayHeight !== lastStatusH ||
+          accel !== lastStatusAccel;
         if (now - fpsWindowStart >= 1000) {
           currentFps = Math.round((fpsFrameCount * 1000) / (now - fpsWindowStart));
           fpsFrameCount = 0;
           fpsWindowStart = now;
+          shouldRefreshPill = true;
         }
-        const fpsSuffix = currentFps > 0 ? ` · ${currentFps}fps` : "";
-        const decTag = accel === "prefer-software" ? " · SW" : "";
-        statusPill.textContent = `CarPlay 运行中 (${frame.displayWidth}×${frame.displayHeight}${fpsSuffix}${decTag})`;
-        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-          canvas.width = frame.displayWidth;
-          canvas.height = frame.displayHeight;
+        if (shouldRefreshPill) {
+          updateStatusPill(frame.displayWidth, frame.displayHeight, accel);
         }
-        ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
-        frame.close();
+        // Coalesce onto VSync: always keep only the newest decoded VideoFrame and release superseded ones.
+        if (pendingFrame) {
+          try { pendingFrame.close(); } catch (_) {}
+        }
+        pendingFrame = frame;
+        if (!rafScheduled) {
+          rafScheduled = true;
+          requestAnimationFrame(renderPendingFrame);
+        }
       },
       error(err) {
         console.error("WebCodecs error:", err);
@@ -270,7 +312,15 @@
         lastConfigKey = null;
         try { decoder.close(); } catch (_) {}
         decoder = null;
-        if (decodePref === "auto" && !runtimeForceSoftware) {
+        const now = Date.now();
+        if (now - lastDecodeErrorMs < 10000) {
+          recentDecodeErrors++;
+        } else {
+          recentDecodeErrors = 1;
+        }
+        lastDecodeErrorMs = now;
+        // Only auto-switch to CPU software decode on Tesla browser or repeated decode failures
+        if (decodePref === "auto" && !runtimeForceSoftware && (isTeslaBrowser || recentDecodeErrors >= 3)) {
           runtimeForceSoftware = true;
           updateDecodeButton();
         }
@@ -314,16 +364,15 @@
     }
     if (!decoder) return;
 
-    // Prevent Tesla Chromium VideoDecoder queue backpressure deadlock while driving
-    if (decoder.decodeQueueSize >= 8) {
-      console.warn("VideoDecoder queue backed up; resetting and requesting IDR");
+    // NEVER drop individual mid-GOP H.264 delta frames (that corrupts every following P-frame!).
+    // Only reset cleanly and request a fresh IDR keyframe if the decoder queue is severely backed up (>20 frames).
+    if (decoder.decodeQueueSize >= 20) {
+      console.warn("VideoDecoder queue severely backed up; resetting and requesting IDR");
       awaitingKeyFrame = true;
       lastConfigKey = null;
       configureDecoder(isH265, lastCodecArgs ? lastCodecArgs.desc : null, true);
       requestKeyframeThrottled();
       if (!isKey) return;
-    } else if (decoder.decodeQueueSize >= 4 && !isKey) {
-      return;
     }
 
     awaitingKeyFrame = false;
@@ -879,6 +928,8 @@
 
   // True 2-finger multitouch tracking with stable HID contact slots (0 and 1) for pinch-to-zoom
   const activeTouches = new Map(); // pointerId -> { slot, x_norm, y_norm, down }
+  let lastTouchMoveSentMs = 0;
+  let pendingTouchMoveTimer = null;
 
   function allocTouchSlot() {
     const used = new Set();
@@ -897,6 +948,10 @@
   }
 
   function sendMultiTouchSnapshot() {
+    if (pendingTouchMoveTimer) {
+      clearTimeout(pendingTouchMoveTimer);
+      pendingTouchMoveTimer = null;
+    }
     const contacts = [];
     for (const t of activeTouches.values()) {
       contacts.push({
@@ -907,7 +962,21 @@
       });
     }
     if (contacts.length > 0) {
+      lastTouchMoveSentMs = performance.now();
       sendJson({ type: "multi_touch", contacts });
+    }
+  }
+
+  function scheduleThrottledTouchMove() {
+    const now = performance.now();
+    const elapsed = now - lastTouchMoveSentMs;
+    if (elapsed >= 16) {
+      sendMultiTouchSnapshot();
+    } else if (!pendingTouchMoveTimer) {
+      pendingTouchMoveTimer = setTimeout(() => {
+        pendingTouchMoveTimer = null;
+        if (activeTouches.size > 0) sendMultiTouchSnapshot();
+      }, 16 - elapsed);
     }
   }
 
@@ -936,7 +1005,7 @@
     entry.x_norm = pos.x_norm;
     entry.y_norm = pos.y_norm;
     entry.down = true;
-    sendMultiTouchSnapshot();
+    scheduleThrottledTouchMove();
   });
 
   function handlePointerRelease(e) {
@@ -991,9 +1060,9 @@
       // auto-switch to software decoding and immediately request a fresh IDR keyframe!
       if (
         decoder &&
-        framesFedSinceOut >= 6 &&
+        framesFedSinceOut >= 15 &&
         now - lastDecodeFeedMs < 2000 &&
-        now - lastFrameOutMs > 2500
+        now - lastFrameOutMs > 3000
       ) {
         console.warn("VideoDecoder stalled while frames arriving; switching to software decode & resetting");
         if (decodePref === "auto" && !runtimeForceSoftware) {

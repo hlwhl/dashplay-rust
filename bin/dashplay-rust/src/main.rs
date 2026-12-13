@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
 use tracing::{error, info, warn};
 use vehicle_profiles::{GenericBrowserProfile, TeslaConfig, TeslaFullscreenPreset, TeslaProfile};
-use web_stream::tls::{load_or_generate_tls, serve_https};
+use web_stream::tls::{load_or_generate_tls, serve_https, NodelayTcpListener};
 use web_stream::{build_router, GatewayState, UiPrefs};
 
 #[derive(Debug, Parser)]
@@ -369,7 +369,7 @@ async fn main() -> Result<()> {
         source_version: airplay_cfg.source_version.clone(),
     };
 
-    let (video_tx, _) = broadcast::channel(16);
+    let (video_tx, _) = broadcast::channel(64);
     let (video_playback_tx, _) = broadcast::channel(32);
     let video_playback_state = Arc::new(AsyncMutex::new(VideoPlaybackState::default()));
     let (airplay_event_tx, mut airplay_event_rx) = broadcast::channel(32);
@@ -747,7 +747,7 @@ async fn main() -> Result<()> {
         }
     });
 
-    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    let listener = NodelayTcpListener(tokio::net::TcpListener::bind(bind_addr).await?);
     info!(
         http = %bind_addr,
         https = %https_bind_addr,

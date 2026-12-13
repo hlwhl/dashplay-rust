@@ -22,7 +22,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{broadcast, mpsc, Mutex};
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 const CT_PLIST: &str = "application/x-apple-binary-plist";
 const CT_PAIRING: &str = "application/pairing+tlv8";
@@ -305,7 +305,11 @@ async fn dispatch_request(
     }
 
     let path = req.uri.to_ascii_lowercase();
-    debug!(method = %req.method, uri = %req.uri, body = req.body.len(), "AirPlay RTSP rx");
+    if path.ends_with("/feedback") {
+        trace!(method = %req.method, uri = %req.uri, body = req.body.len(), "AirPlay RTSP rx");
+    } else {
+        debug!(method = %req.method, uri = %req.uri, body = req.body.len(), "AirPlay RTSP rx");
+    }
 
     match req.method.as_str() {
         "RECORD" => {
@@ -811,7 +815,7 @@ async fn start_event_channel(
                                 plain_buf = tail;
                                 for msg in msgs {
                                     if msg.method.starts_with("RTSP/") || msg.method.starts_with("HTTP/") {
-                                        debug!(method = %msg.method, uri = %msg.uri, body_len = msg.body.len(), "AirPlay reverse event response");
+                                        trace!(method = %msg.method, uri = %msg.uri, body_len = msg.body.len(), "AirPlay reverse event response");
                                         continue;
                                     }
                                     info!(method = %msg.method, uri = %msg.uri, body_len = msg.body.len(), "AirPlay reverse event request");
