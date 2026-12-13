@@ -129,8 +129,12 @@
 
   function reportViewport() {
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.max(640, Math.round(window.innerWidth * dpr));
-    canvas.height = Math.max(360, Math.round(window.innerHeight * dpr));
+    // Never overwrite canvas.width/height here when video is already painted — setting
+    // canvas.width clears the canvas to blank black, breaking last-frame hold across resize!
+    if (!hasVideoFrame) {
+      canvas.width = Math.max(640, Math.round(window.innerWidth * dpr));
+      canvas.height = Math.max(360, Math.round(window.innerHeight * dpr));
+    }
     sendJson({
       type: "viewport",
       css_width: window.innerWidth,
@@ -963,7 +967,15 @@
       if (hasVideoFrame) requestKeyframeThrottled();
     }
   });
-  window.addEventListener("resize", reportViewport);
+  let resizeDebounceTimer = null;
+  window.addEventListener("resize", () => {
+    updateFullscreenButton();
+    if (resizeDebounceTimer) clearTimeout(resizeDebounceTimer);
+    resizeDebounceTimer = setTimeout(() => {
+      resizeDebounceTimer = null;
+      reportViewport();
+    }, 500);
+  });
 
   // Dead-socket heartbeat + Tesla D-gear VideoDecoder stall auto-recovery watchdog
   setInterval(() => {

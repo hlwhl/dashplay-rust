@@ -388,6 +388,13 @@ async fn main() -> Result<()> {
         }
     };
 
+    let airplay_connected = Arc::new(AtomicBool::new(false));
+    let negotiated_size = Arc::new(Mutex::new((
+        airplay_cfg.width_pixels,
+        airplay_cfg.height_pixels,
+    )));
+    let (resize_reneg_tx, mut resize_reneg_rx) = mpsc::channel::<(u32, u32)>(8);
+
     let airplay_cfg_shared = Arc::new(AsyncMutex::new(airplay_cfg));
     let airplay_rt = Arc::new(AirPlayRuntime {
         config: airplay_cfg_shared.clone(),
@@ -400,8 +407,12 @@ async fn main() -> Result<()> {
         event_tx: airplay_event_tx,
         cmd_tx: airplay_cmd_tx.clone(),
     });
-    // Also apply display size / DPI updates even while no AirPlay session is active yet so the very first /info matches!
+    // Apply display size / DPI updates immediately, and trigger debounced renegotiation
+    // if an active AirPlay session's viewport changed significantly (matching DashPlay behavior).
     let mut cfg_cmd_rx = airplay_cmd_tx.subscribe();
+    let cfg_connected = airplay_connected.clone();
+    let cfg_negotiated = negotiated_size.clone();
+    let cfg_resize_tx = resize_reneg_tx.clone();
     tokio::spawn(async move {
         while let Ok(cmd) = cfg_cmd_rx.recv().await {
             match cmd {
@@ -411,6 +422,19 @@ async fn main() -> Result<()> {
                         info!(width, height, "updated AirPlay target display dimensions from browser viewport");
                         cfg.width_pixels = width;
                         cfg.height_pixels = height;
+                    }
+                    if !cfg_connected.load(Ordering::Relaxed) {
+                        *cfg_negotiated.lock().unwrap() = (width, height);
+                    } else {
+                        let (nw, nh) = *cfg_negotiated.lock().unwrap();
+                        let dw = width.abs_diff(nw);
+                        let dh = height.abs_diff(nh);
+                        let old_r = (nw as f32) / (nh.max(1) as f32);
+                        let new_r = (width as f32) / (height.max(1) as f32);
+                        let ratio_diff = (new_r - old_r).abs() / old_r.max(0.01);
+                        if dw >= 48 || dh >= 48 || ratio_diff > 0.05 {
+                            let _ = cfg_resize_tx.try_send((width, height));
+                        }
                     }
                 }
                 airplay_cp::server::AirPlayControlCommand::UpdatePhysicalWidth { width_mm } => {
@@ -452,7 +476,6 @@ async fn main() -> Result<()> {
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or(CertStatus::SelfSigned);
 
-    let airplay_connected = Arc::new(AtomicBool::new(false));
     let last_disconnect: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let (browser_opened_tx, mut browser_opened_rx) = mpsc::channel::<()>(8);
 
@@ -525,11 +548,51 @@ async fn main() -> Result<()> {
         #[derive(Debug)]
         enum InviteTrigger {
             BrowserOpened,
+            ViewportResized,
             BluetoothConnected(String),
             WifiClientJoined,
         }
 
         let (trigger_tx, mut trigger_rx) = mpsc::channel::<InviteTrigger>(16);
+
+        // Debounced viewport-resize renegotiator: waits 1.2s for resize to settle, then
+        // cleanly tears down & re-invites iPhone with the new exact resolution (keeping last frame on canvas).
+        let r_state = state.clone();
+        let r_neg = negotiated_size.clone();
+        let r_trig = trigger_tx.clone();
+        tokio::spawn(async move {
+            while let Some(mut latest) = resize_reneg_rx.recv().await {
+                loop {
+                    match tokio::time::timeout(Duration::from_millis(1200), resize_reneg_rx.recv()).await {
+                        Ok(Some(newer)) => latest = newer,
+                        _ => break,
+                    }
+                }
+                if !r_state.airplay_connected.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if r_state.session.lock().unwrap().active_clients() == 0 {
+                    continue;
+                }
+                let (nw, nh) = *r_neg.lock().unwrap();
+                if latest == (nw, nh) {
+                    continue;
+                }
+                *r_neg.lock().unwrap() = latest;
+                info!(
+                    old_w = nw,
+                    old_h = nh,
+                    new_w = latest.0,
+                    new_h = latest.1,
+                    "browser viewport resized; renegotiating CarPlay resolution"
+                );
+                let _ = r_state
+                    .airplay_cmd_tx
+                    .send(airplay_cp::server::AirPlayControlCommand::Disconnect);
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                let _ = r_trig.try_send(InviteTrigger::ViewportResized);
+            }
+        });
 
         // Trigger 1: BlueZ D-Bus Device1.Connected signal watcher
         let (bt_conn_tx, mut bt_conn_rx) = mpsc::channel::<String>(8);
@@ -604,10 +667,12 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
-                // 20s anti-spam debounce across triggers
-                if let Some(prev) = last_invite_at {
-                    if prev.elapsed() < Duration::from_secs(20) {
-                        continue;
+                // 20s anti-spam debounce across triggers (bypassed for intentional ViewportResized renegotiation)
+                if !matches!(trigger, InviteTrigger::ViewportResized) {
+                    if let Some(prev) = last_invite_at {
+                        if prev.elapsed() < Duration::from_secs(20) {
+                            continue;
+                        }
                     }
                 }
                 let dbus = ar_state.board.bluetooth_config().dbus_address;
