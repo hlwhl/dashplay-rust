@@ -577,7 +577,7 @@
     const next = !autoReconnectEnabled;
     savePrefs(
       { auto_reconnect: next },
-      next ? "已开启上车自动无感重连（开机后自动邀请已配对 iPhone）" : "已关闭上车自动重连"
+      next ? "已开启事件驱动自动邀请（打开页面 / 手机连入蓝牙或 Wi-Fi 时自动邀请一次）" : "已关闭自动邀请"
     );
   });
 

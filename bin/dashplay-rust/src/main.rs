@@ -14,12 +14,13 @@ use iap2_bt::bluez;
 use iap2_bt::wireless::WirelessCarPlayInfo;
 use mfi_auth::{OfflineFileMfi, UnconfiguredMfi};
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, Mutex as AsyncMutex};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
 use tracing::{error, info, warn};
 use vehicle_profiles::{GenericBrowserProfile, TeslaConfig, TeslaFullscreenPreset, TeslaProfile};
 use web_stream::tls::{load_or_generate_tls, serve_https};
@@ -451,6 +452,7 @@ async fn main() -> Result<()> {
 
     let airplay_connected = Arc::new(AtomicBool::new(false));
     let last_disconnect: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let (browser_opened_tx, mut browser_opened_rx) = mpsc::channel::<()>(8);
 
     let state = Arc::new(GatewayState {
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -463,6 +465,11 @@ async fn main() -> Result<()> {
         cert_status: Mutex::new(initial_cert_status),
         prefs: Mutex::new(initial_prefs),
         airplay_connected: airplay_connected.clone(),
+        browser_opened_tx: if board_kind == "zte_f50" && manage_f50_bt {
+            Some(browser_opened_tx)
+        } else {
+            None
+        },
         session: Mutex::new(SessionCoordinator::new(Duration::from_secs(
             session_hold_secs,
         ))),
@@ -504,17 +511,82 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Hands-free auto-reconnect supervisor: automatically invites the last paired iPhone over
-    // Bluetooth iAP2 when booting in the car and no CarPlay session is active yet.
+    // Event-driven hands-free auto-invite (ZERO Bluetooth polling):
+    // Fires a single polite iAP2 invitation whenever:
+    //  1) A paired iPhone connects to F50 Bluetooth (BlueZ D-Bus Device1.Connected = true)
+    //  2) A new Wi-Fi client joins F50 DHCP leases (/tmp/dhcp.leases mtime change)
+    //  3) The Tesla browser opens the CarPlay page while no CarPlay session is active
+    //  4) Once shortly after boot (one-shot)
+    // Protected by a 25s debounce so disconnecting manually never triggers spam loops.
     if board_kind == "zte_f50" && manage_f50_bt {
+        #[derive(Debug)]
+        enum InviteTrigger {
+            BootOnce,
+            BrowserOpened,
+            BluetoothConnected(String),
+            WifiClientJoined(String),
+        }
+
+        let (trigger_tx, mut trigger_rx) = mpsc::channel::<InviteTrigger>(16);
+
+        // Trigger 1: BlueZ D-Bus Device1.Connected signal watcher
+        let (bt_conn_tx, mut bt_conn_rx) = mpsc::channel::<String>(8);
+        bluez::spawn_connect_watcher(state.board.bluetooth_config().dbus_address, bt_conn_tx);
+        let t_bt = trigger_tx.clone();
+        tokio::spawn(async move {
+            while let Some(mac) = bt_conn_rx.recv().await {
+                let _ = t_bt.try_send(InviteTrigger::BluetoothConnected(mac));
+            }
+        });
+
+        // Trigger 2: OpenWrt dnsmasq /tmp/dhcp.leases mtime-gated Wi-Fi join watcher
+        let t_wifi = trigger_tx.clone();
+        tokio::spawn(async move {
+            let lease_path = Path::new("/tmp/dhcp.leases");
+            let mut last_mtime: Option<SystemTime> = None;
+            let mut known_macs: HashSet<String> = read_dhcp_lease_macs(lease_path);
+            let mut ticker = tokio::time::interval(Duration::from_secs(3));
+            loop {
+                ticker.tick().await;
+                let Ok(meta) = std::fs::metadata(lease_path) else {
+                    continue;
+                };
+                let mtime = meta.modified().ok();
+                if mtime == last_mtime {
+                    continue;
+                }
+                last_mtime = mtime;
+                let current = read_dhcp_lease_macs(lease_path);
+                for mac in current.difference(&known_macs) {
+                    let _ = t_wifi.try_send(InviteTrigger::WifiClientJoined(mac.clone()));
+                }
+                known_macs = current;
+            }
+        });
+
+        // Trigger 3: Browser WebSocket opened while CarPlay is idle
+        let t_web = trigger_tx.clone();
+        tokio::spawn(async move {
+            while browser_opened_rx.recv().await.is_some() {
+                let _ = t_web.try_send(InviteTrigger::BrowserOpened);
+            }
+        });
+
+        // Trigger 4: One-shot gentle check 4s after boot
+        let t_boot = trigger_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let _ = t_boot.try_send(InviteTrigger::BootOnce);
+        });
+
         let ar_state = state.clone();
         let ar_last_dc = last_disconnect.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(4)).await;
-            let mut interval = tokio::time::interval(Duration::from_secs(12));
-            loop {
-                interval.tick().await;
+            let mut last_invite_at: Option<Instant> = None;
+            while let Some(trigger) = trigger_rx.recv().await {
                 if ar_state.airplay_connected.load(Ordering::Relaxed) {
+                    // Already active; reset debounce so next fresh session can trigger cleanly
+                    last_invite_at = None;
                     continue;
                 }
                 let (enabled, preferred_mac) = {
@@ -524,8 +596,21 @@ async fn main() -> Result<()> {
                 if !enabled {
                     continue;
                 }
-                if let Some(dc) = *ar_last_dc.lock().unwrap() {
-                    if dc.elapsed() < Duration::from_secs(6) {
+                // Respect manual disconnect cooldown for passive triggers
+                let is_passive = matches!(
+                    trigger,
+                    InviteTrigger::WifiClientJoined(_) | InviteTrigger::BootOnce
+                );
+                if is_passive {
+                    if let Some(dc) = *ar_last_dc.lock().unwrap() {
+                        if dc.elapsed() < Duration::from_secs(15) {
+                            continue;
+                        }
+                    }
+                }
+                // 25s anti-spam debounce across all triggers
+                if let Some(prev) = last_invite_at {
+                    if prev.elapsed() < Duration::from_secs(25) {
                         continue;
                     }
                 }
@@ -534,26 +619,34 @@ async fn main() -> Result<()> {
                 if !bt.available || !bt.powered || bt.discovering {
                     continue;
                 }
-                let target_mac = preferred_mac
-                    .as_deref()
-                    .and_then(|pref| {
-                        bt.devices
-                            .iter()
-                            .find(|d| d.paired && d.address.eq_ignore_ascii_case(pref))
-                            .map(|d| d.address.clone())
-                    })
-                    .or_else(|| {
-                        bt.devices
-                            .iter()
-                            .find(|d| d.paired)
-                            .map(|d| d.address.clone())
-                    });
+                let target_mac = match &trigger {
+                    InviteTrigger::BluetoothConnected(mac) => bt
+                        .devices
+                        .iter()
+                        .find(|d| d.paired && d.address.eq_ignore_ascii_case(mac))
+                        .map(|d| d.address.clone()),
+                    _ => preferred_mac
+                        .as_deref()
+                        .and_then(|pref| {
+                            bt.devices
+                                .iter()
+                                .find(|d| d.paired && d.address.eq_ignore_ascii_case(pref))
+                                .map(|d| d.address.clone())
+                        })
+                        .or_else(|| {
+                            bt.devices
+                                .iter()
+                                .find(|d| d.paired)
+                                .map(|d| d.address.clone())
+                        }),
+                };
                 let Some(mac) = target_mac else {
                     continue;
                 };
+                last_invite_at = Some(Instant::now());
                 let wifi_info = ar_state.wifi_info.lock().unwrap().clone();
                 let mfi = ar_state.mfi.clone();
-                info!(%mac, "auto-reconnect: inviting paired iPhone for wireless CarPlay");
+                info!(?trigger, %mac, "event-driven auto-invite: launching wireless CarPlay once");
                 let _ = tokio::time::timeout(
                     Duration::from_secs(18),
                     bluez::invite_iphone(dbus.as_deref(), &mac, wifi_info, mfi),
@@ -609,4 +702,40 @@ async fn main() -> Result<()> {
         .await?;
 
     Ok(())
+}
+
+fn parse_dhcp_lease_macs(contents: &str) -> HashSet<String> {
+    contents
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let _expiry = parts.next()?;
+            let mac = parts.next()?;
+            if mac.len() == 17 && mac.matches(':').count() == 5 {
+                Some(mac.to_uppercase())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn read_dhcp_lease_macs(path: &Path) -> HashSet<String> {
+    std::fs::read_to_string(path)
+        .map(|s| parse_dhcp_lease_macs(&s))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_openwrt_dnsmasq_dhcp_lease_macs() {
+        let sample = "1797200000 64:31:35:06:ac:88 192.168.77.152 iPhone *\n1797200010 aa:bb:cc:dd:ee:ff 192.168.77.200 MacBook *\n";
+        let macs = parse_dhcp_lease_macs(sample);
+        assert!(macs.contains("64:31:35:06:AC:88"));
+        assert!(macs.contains("AA:BB:CC:DD:EE:FF"));
+        assert_eq!(macs.len(), 2);
+    }
 }

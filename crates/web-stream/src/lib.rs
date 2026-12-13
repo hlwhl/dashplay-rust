@@ -22,11 +22,11 @@ use iap2_bt::bluez::{self, BluetoothAdapterStatus};
 use iap2_bt::wireless::WirelessCarPlayInfo;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tls::HotReloadTls;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, error, info, warn};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -94,6 +94,7 @@ pub struct GatewayState {
     pub cert_status: Mutex<CertStatus>,
     pub prefs: Mutex<UiPrefs>,
     pub airplay_connected: Arc<AtomicBool>,
+    pub browser_opened_tx: Option<mpsc::Sender<()>>,
     pub session: Mutex<SessionCoordinator>,
     pub last_thermal: Mutex<ThermalStatus>,
     pub last_viewport: Mutex<Option<ViewportSize>>,
@@ -522,6 +523,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
             .send(AirPlayControlCommand::ForceKeyframe);
     }
     info!("browser WebSocket client connected");
+    if !state.airplay_connected.load(Ordering::Relaxed) {
+        if let Some(tx) = &state.browser_opened_tx {
+            let _ = tx.try_send(());
+        }
+    }
 
     let (mut ws_tx, mut ws_rx) = socket.split();
 

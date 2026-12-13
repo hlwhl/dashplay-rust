@@ -8,6 +8,18 @@ use std::sync::Arc;
 
 pub const IAP2_UUID: &str = "00000000-deca-fade-deca-deafdecacafe";
 
+/// Extracts `AA:BB:CC:DD:EE:FF` from a BlueZ device object path like `/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF`.
+pub fn mac_from_bluez_path(path: &str) -> Option<String> {
+    let last = path.rsplit('/').next()?;
+    let hex_part = last.strip_prefix("dev_")?;
+    let mac = hex_part.replace('_', ":").to_uppercase();
+    if mac.len() == 17 && mac.matches(':').count() == 5 {
+        Some(mac)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BluetoothDeviceInfo {
     pub address: String,
@@ -30,6 +42,7 @@ pub struct BluetoothAdapterStatus {
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use super::*;
+    use futures_util::StreamExt;
     use std::collections::HashMap;
     use std::os::fd::{IntoRawFd, OwnedFd};
     use std::os::unix::net::UnixStream as StdUnixStream;
@@ -483,6 +496,65 @@ mod linux_impl {
 
         rfcomm_res
     }
+
+    /// Subscribes to BlueZ D-Bus `PropertiesChanged` signals on `org.bluez.Device1` and emits
+    /// the device MAC whenever a paired phone transitions to `Connected = true`. Zero polling!
+    pub fn spawn_connect_watcher(
+        dbus_address: Option<String>,
+        on_connected: tokio::sync::mpsc::Sender<String>,
+    ) {
+        tokio::spawn(async move {
+            loop {
+                let conn = match connect_bus(dbus_address.as_deref()).await {
+                    Ok(c) => c,
+                    Err(err) => {
+                        warn!(%err, "BlueZ connect watcher waiting for D-Bus");
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        continue;
+                    }
+                };
+                let rule = match zbus::MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .interface("org.freedesktop.DBus.Properties")
+                    .and_then(|b| b.member("PropertiesChanged"))
+                    .and_then(|b| b.arg(0, "org.bluez.Device1"))
+                    .map(|b| b.build())
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        warn!(%err, "failed to build BlueZ PropertiesChanged match rule");
+                        return;
+                    }
+                };
+                match zbus::MessageStream::for_match_rule(rule, &conn, Some(32)).await {
+                    Ok(mut stream) => {
+                        info!("BlueZ D-Bus Device1 connect watcher active (event-driven)");
+                        while let Some(item) = stream.next().await {
+                            let Ok(msg) = item else { continue };
+                            let hdr = msg.header();
+                            let Some(path) = hdr.path() else { continue };
+                            let Ok((iface, changed, _invalidated)) = msg
+                                .body()
+                                .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+                            else {
+                                continue;
+                            };
+                            if iface == "org.bluez.Device1" && prop_bool(&changed, "Connected") {
+                                if let Some(mac) = mac_from_bluez_path(path.as_str()) {
+                                    info!(%mac, "BlueZ D-Bus event: device Connected=true");
+                                    let _ = on_connected.try_send(mac);
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(%err, "BlueZ PropertiesChanged stream failed; retrying");
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -506,6 +578,12 @@ mod stub_impl {
 
     pub fn spawn_pairing_agent(_dbus_address: Option<String>) {}
 
+    pub fn spawn_connect_watcher(
+        _dbus_address: Option<String>,
+        _on_connected: tokio::sync::mpsc::Sender<String>,
+    ) {
+    }
+
     pub async fn set_discovery(_dbus_address: Option<&str>, _enable: bool) -> Result<()> {
         Ok(())
     }
@@ -528,3 +606,17 @@ mod stub_impl {
 pub use linux_impl::*;
 #[cfg(not(target_os = "linux"))]
 pub use stub_impl::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_mac_from_bluez_device_path() {
+        assert_eq!(
+            mac_from_bluez_path("/org/bluez/hci0/dev_64_31_35_06_AC_88").as_deref(),
+            Some("64:31:35:06:AC:88")
+        );
+        assert_eq!(mac_from_bluez_path("/org/bluez/hci0"), None);
+    }
+}
