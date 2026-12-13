@@ -326,7 +326,7 @@ async fn main() -> Result<()> {
         device_id: active_bt_mac.clone(),
         bt_mac: active_bt_mac.clone(),
         width_pixels: initial_prefs.last_stream_width.unwrap_or(1280).clamp(640, 1920),
-        height_pixels: initial_prefs.last_stream_height.unwrap_or(720).clamp(480, 1408),
+        height_pixels: initial_prefs.last_stream_height.unwrap_or(720).clamp(480, 1080),
         width_physical_mm: initial_prefs.width_physical_mm.clamp(120, 420),
         disable_audio_output: vehicle.audio_mode() == AudioMode::NativeCarBluetoothOnly,
         ..Default::default()
@@ -561,6 +561,7 @@ async fn main() -> Result<()> {
         let r_neg = negotiated_size.clone();
         let r_trig = trigger_tx.clone();
         tokio::spawn(async move {
+            let mut last_reneg_at: Option<Instant> = None;
             while let Some(mut latest) = resize_reneg_rx.recv().await {
                 loop {
                     match tokio::time::timeout(Duration::from_millis(1200), resize_reneg_rx.recv()).await {
@@ -571,13 +572,20 @@ async fn main() -> Result<()> {
                 if !r_state.airplay_connected.load(Ordering::Relaxed) {
                     continue;
                 }
-                if r_state.session.lock().unwrap().active_clients() == 0 {
+                // Avoid ping-ponging resolution when multiple differently sized browser tabs are open
+                if r_state.session.lock().unwrap().active_clients() != 1 {
                     continue;
+                }
+                if let Some(prev) = last_reneg_at {
+                    if prev.elapsed() < Duration::from_secs(12) {
+                        continue;
+                    }
                 }
                 let (nw, nh) = *r_neg.lock().unwrap();
                 if latest == (nw, nh) {
                     continue;
                 }
+                last_reneg_at = Some(Instant::now());
                 *r_neg.lock().unwrap() = latest;
                 info!(
                     old_w = nw,

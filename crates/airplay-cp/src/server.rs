@@ -112,6 +112,8 @@ struct ActiveSession {
     ntp: Option<NtpClockServer>,
     screen: Option<ScreenStreamServer>,
     video_stream_id: Option<u64>,
+    negotiated_width: u32,
+    negotiated_height: u32,
     last_modes_body: Vec<u8>,
     keepalive_task: Option<tokio::task::JoinHandle<()>>,
     event_cmd_tx: Option<mpsc::Sender<EventChannelMsg>>,
@@ -148,6 +150,8 @@ async fn handle_control_connection(
         ntp: None,
         screen: None,
         video_stream_id: None,
+        negotiated_width: 1280,
+        negotiated_height: 720,
         last_modes_body: Vec::new(),
         keepalive_task: None,
         event_cmd_tx: None,
@@ -190,9 +194,8 @@ async fn handle_control_connection(
                         }
                         AirPlayControlCommand::Touch(ev) => {
                             if let Some(tx) = &sess.event_cmd_tx {
-                                let cfg = rt.config.lock().await;
-                                let x = ev.x_norm.clamp(0.0, 1.0) * (cfg.width_pixels as f32);
-                                let y = ev.y_norm.clamp(0.0, 1.0) * (cfg.height_pixels as f32);
+                                let x = ev.x_norm.clamp(0.0, 1.0) * (sess.negotiated_width as f32);
+                                let y = ev.y_norm.clamp(0.0, 1.0) * (sess.negotiated_height as f32);
                                 let down = matches!(ev.phase, TouchPhase::Down | TouchPhase::Move);
                                 let contact = TouchContact { slot: 0, x, y, down };
                                 let report = hid::encode_touch_report(&[contact]);
@@ -200,28 +203,36 @@ async fn handle_control_connection(
                                     first_touch_logged = true;
                                     info!(x = x.round() as u32, y = y.round() as u32, down, "AirPlay first HID touch report sent");
                                 }
-                                let _ = tx.try_send(EventChannelMsg::session(hid_report_command(hid::TOUCH_HID_UID, report)));
+                                if let Err(err) = tx.try_send(EventChannelMsg::session(hid_report_command(hid::TOUCH_HID_UID, report))) {
+                                    warn!(%err, "failed to enqueue HID touch report to reverse event channel");
+                                }
                             }
                         }
                         AirPlayControlCommand::MultiTouch(contacts) => {
                             if let Some(tx) = &sess.event_cmd_tx {
-                                let cfg = rt.config.lock().await;
                                 let mapped: Vec<TouchContact> = contacts
                                     .iter()
                                     .take(2)
                                     .map(|c| TouchContact {
                                         slot: c.slot,
-                                        x: c.x_norm.clamp(0.0, 1.0) * (cfg.width_pixels as f32),
-                                        y: c.y_norm.clamp(0.0, 1.0) * (cfg.height_pixels as f32),
+                                        x: c.x_norm.clamp(0.0, 1.0) * (sess.negotiated_width as f32),
+                                        y: c.y_norm.clamp(0.0, 1.0) * (sess.negotiated_height as f32),
                                         down: c.down,
                                     })
                                     .collect();
                                 let report = hid::encode_touch_report(&mapped);
                                 if !first_touch_logged {
                                     first_touch_logged = true;
-                                    info!(fingers = mapped.len(), "AirPlay first HID multi-touch report sent");
+                                    info!(
+                                        fingers = mapped.len(),
+                                        neg_w = sess.negotiated_width,
+                                        neg_h = sess.negotiated_height,
+                                        "AirPlay first HID multi-touch report sent"
+                                    );
                                 }
-                                let _ = tx.try_send(EventChannelMsg::session(hid_report_command(hid::TOUCH_HID_UID, report)));
+                                if let Err(err) = tx.try_send(EventChannelMsg::session(hid_report_command(hid::TOUCH_HID_UID, report))) {
+                                    warn!(%err, "failed to enqueue HID multi-touch report to reverse event channel");
+                                }
                             }
                         }
                         AirPlayControlCommand::VideoPlayerReport(report) => {
@@ -355,6 +366,8 @@ async fn dispatch_request(
         },
         _ if path.ends_with("/info") => {
             let cfg = rt.config.lock().await.clone();
+            sess.negotiated_width = cfg.width_pixels;
+            sess.negotiated_height = cfg.height_pixels;
             info!(
                 width = cfg.width_pixels,
                 height = cfg.height_pixels,
@@ -799,33 +812,49 @@ async fn start_event_channel(
                     let mut wire = head.into_bytes();
                     wire.extend_from_slice(&body);
                     let encrypted = cipher.encrypt(&wire);
-                    if stream.write_all(&encrypted).await.is_err() || stream.flush().await.is_err() {
+                    if let Err(err) = stream.write_all(&encrypted).await {
+                        warn!(%err, "AirPlay reverse event channel write failed");
+                        break;
+                    }
+                    if let Err(err) = stream.flush().await {
+                        warn!(%err, "AirPlay reverse event channel flush failed");
                         break;
                     }
                 }
                 res = stream.read(&mut read_buf) => {
                     match res {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => {
+                            warn!("AirPlay reverse event channel closed by peer (EOF)");
+                            break;
+                        }
+                        Err(err) => {
+                            warn!(%err, "AirPlay reverse event channel read error");
+                            break;
+                        }
                         Ok(n) => {
                             enc_buf.extend_from_slice(&read_buf[..n]);
-                            if let Ok((dec, rest)) = cipher.decrypt(&enc_buf) {
-                                enc_buf = rest;
-                                plain_buf.extend_from_slice(&dec);
-                                let (msgs, tail) = RtspRequest::parse_all(&plain_buf);
-                                plain_buf = tail;
-                                for msg in msgs {
-                                    if msg.method.starts_with("RTSP/") || msg.method.starts_with("HTTP/") {
-                                        trace!(method = %msg.method, uri = %msg.uri, body_len = msg.body.len(), "AirPlay reverse event response");
-                                        continue;
+                            match cipher.decrypt(&enc_buf) {
+                                Ok((dec, rest)) => {
+                                    enc_buf = rest;
+                                    plain_buf.extend_from_slice(&dec);
+                                    let (msgs, tail) = RtspRequest::parse_all(&plain_buf);
+                                    plain_buf = tail;
+                                    for msg in msgs {
+                                        if msg.method.starts_with("RTSP/") || msg.method.starts_with("HTTP/") {
+                                            trace!(method = %msg.method, uri = %msg.uri, body_len = msg.body.len(), "AirPlay reverse event response");
+                                            continue;
+                                        }
+                                        info!(method = %msg.method, uri = %msg.uri, body_len = msg.body.len(), "AirPlay reverse event request");
+                                        let resp = build_rtsp_response(&msg, 200, None, &[]);
+                                        let enc = cipher.encrypt(&resp);
+                                        let _ = stream.write_all(&enc).await;
+                                        let _ = stream.flush().await;
                                     }
-                                    info!(method = %msg.method, uri = %msg.uri, body_len = msg.body.len(), "AirPlay reverse event request");
-                                    let resp = build_rtsp_response(&msg, 200, None, &[]);
-                                    let enc = cipher.encrypt(&resp);
-                                    let _ = stream.write_all(&enc).await;
-                                    let _ = stream.flush().await;
                                 }
-                            } else {
-                                break;
+                                Err(err) => {
+                                    warn!(%err, "AirPlay reverse event channel decrypt failed");
+                                    break;
+                                }
                             }
                         }
                     }

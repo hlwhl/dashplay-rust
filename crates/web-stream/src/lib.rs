@@ -711,26 +711,16 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
     info!("browser WebSocket client disconnected");
 }
 
-/// Computes crisp Retina-grade H.264 stream dimensions preserving the browser's exact aspect ratio.
-/// Targets ~2.16M pixels (safely within H.264 Level 4.2's 8704-macroblock 60fps ceiling) so even
-/// dpr=1.0 browsers (such as Tesla MCU2/MCU3) trigger Apple CarPlay's @2x HiDPI UI rendering.
+/// Computes crisp H.264 stream dimensions preserving the browser's exact aspect ratio.
+/// Strictly fits within 1920x1080 (scaling small dpr=1.0 viewports up to hit 1920w or 1080h)
+/// so Apple CarPlay never hits >1080 height encoder throttling while staying crisp and smooth at 60fps.
 pub fn compute_stream_dimensions(vp: ViewportSize) -> (u32, u32) {
     let css_w = vp.css_width.max(320) as f32;
     let css_h = vp.css_height.max(240) as f32;
-    let aspect = css_w / css_h;
+    let scale = (1920.0 / css_w).min(1080.0 / css_h);
 
-    const TARGET_AREA: f32 = 2_160_000.0;
-    const MAX_W: f32 = 1920.0;
-    const MAX_H: f32 = 1408.0;
-
-    let mut w = (TARGET_AREA * aspect).sqrt();
-    let mut h = (TARGET_AREA / aspect).sqrt();
-    let clamp_scale = (MAX_W / w).min(MAX_H / h).min(1.0);
-    w *= clamp_scale;
-    h *= clamp_scale;
-
-    let w_aligned = ((w.round() as u32) & !7).clamp(640, 1920);
-    let h_aligned = ((h.round() as u32) & !7).clamp(480, 1408);
+    let w_aligned = (((css_w * scale).round() as u32) & !7).clamp(640, 1920);
+    let h_aligned = (((css_h * scale).round() as u32) & !7).clamp(480, 1080);
     (w_aligned, h_aligned)
 }
 
@@ -750,15 +740,15 @@ mod tests {
         });
         assert_eq!((w1, h1), (1920, 1080));
 
-        // Near-square dpr=1.0 viewport scales up to crisp HiDPI (>160 PPI at 240mm) within H.264 L4.2
+        // Non-16:9 viewport scales to 1080p height preserving aspect ratio without exceeding 1080h
         let (w2, h2) = compute_stream_dimensions(ViewportSize {
-            css_width: 1024,
-            css_height: 932,
+            css_width: 1819,
+            css_height: 1292,
             device_pixel_ratio: 1.0,
             screen_width: 2560,
             screen_height: 1440,
         });
-        assert_eq!((w2, h2), (1536, 1400));
-        assert!((w2 / 16) * (h2 / 16) <= 8704);
+        assert_eq!((w2, h2), (1520, 1080));
+        assert!(h2 <= 1080);
     }
 }
