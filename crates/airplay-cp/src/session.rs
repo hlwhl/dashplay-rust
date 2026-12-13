@@ -59,9 +59,22 @@ impl SessionCoordinator {
 
     /// Called when an upstream iPhone AirPlay stream becomes active.
     pub fn on_iphone_stream_started(&mut self) {
-        self.state = SessionState::Streaming;
-        self.hold_started_at = None;
+        if self.active_clients > 0 {
+            self.state = SessionState::Streaming;
+            self.hold_started_at = None;
+        } else {
+            // No browser page is open yet; hold briefly and release if still unused.
+            self.state = SessionState::HeldForReload;
+            self.hold_started_at = Some(Instant::now());
+        }
         self.force_keyframe_pending = true;
+    }
+
+    /// Called when the upstream iPhone AirPlay session disconnects.
+    pub fn on_iphone_disconnected(&mut self) {
+        self.state = SessionState::Idle;
+        self.hold_started_at = None;
+        self.force_keyframe_pending = false;
     }
 
     /// Called when the browser signals an upcoming fullscreen redirect before unloading.

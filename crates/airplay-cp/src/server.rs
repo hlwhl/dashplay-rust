@@ -34,6 +34,7 @@ static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(13001);
 #[derive(Debug, Clone)]
 pub enum AirPlayControlCommand {
     ForceKeyframe,
+    Disconnect,
     Touch(TouchEvent),
     MultiTouch(Vec<MultiTouchContact>),
     SetNightMode(bool),
@@ -177,6 +178,10 @@ async fn handle_control_connection(
                             if let Some(tx) = &sess.event_cmd_tx {
                                 let _ = tx.try_send(EventChannelMsg::session(force_keyframe_command()));
                             }
+                        }
+                        AirPlayControlCommand::Disconnect => {
+                            info!(%peer, "closing active AirPlay CarPlay session on Disconnect command");
+                            break;
                         }
                         AirPlayControlCommand::SetNightMode(night) => {
                             if let Some(tx) = &sess.event_cmd_tx {

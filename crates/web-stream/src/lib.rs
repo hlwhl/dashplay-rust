@@ -131,6 +131,7 @@ enum ServerMessage {
         fullscreen: core_traits::FullscreenStrategy,
     },
     VideoPlayback(VideoPlaybackCommand),
+    Pong,
 }
 
 #[derive(Debug, Deserialize)]
@@ -561,11 +562,19 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
 
     let mut video_rx = state.video_tx.subscribe();
     let mut vp_rx = state.video_playback_tx.subscribe();
+    let (pong_tx, mut pong_rx) = mpsc::channel::<()>(8);
     let state_for_send = state.clone();
 
     let send_task = tokio::spawn(async move {
         loop {
             tokio::select! {
+                Some(()) = pong_rx.recv() => {
+                    if let Ok(text) = serde_json::to_string(&ServerMessage::Pong) {
+                        if ws_tx.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
                 vp_res = vp_rx.recv() => {
                     match vp_res {
                         Ok(cmd) => {
@@ -663,7 +672,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
                         .airplay_cmd_tx
                         .send(AirPlayControlCommand::SetVideoPlaybackAllowed(allowed));
                 }
-                Ok(ClientMessage::Ping) => {}
+                Ok(ClientMessage::Ping) => {
+                    let _ = pong_tx.try_send(());
+                }
                 Err(err) => {
                     debug!(%err, "ignored unknown client message");
                 }

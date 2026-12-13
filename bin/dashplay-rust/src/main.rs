@@ -503,6 +503,7 @@ async fn main() -> Result<()> {
                 }
                 AirPlaySessionEvent::Disconnected => {
                     ev_state.airplay_connected.store(false, Ordering::Relaxed);
+                    coord.on_iphone_disconnected();
                     *ev_last_dc.lock().unwrap() = Some(Instant::now());
                     *ev_state.last_codec_config.lock().unwrap() = None;
                     *ev_state.last_keyframe.lock().unwrap() = None;
@@ -511,20 +512,19 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Event-driven hands-free auto-invite (ZERO Bluetooth polling):
-    // Fires a single polite iAP2 invitation whenever:
-    //  1) A paired iPhone connects to F50 Bluetooth (BlueZ D-Bus Device1.Connected = true)
-    //  2) A new Wi-Fi client joins F50 DHCP leases (/tmp/dhcp.leases mtime change)
-    //  3) The Tesla browser opens the CarPlay page while no CarPlay session is active
-    //  4) Once shortly after boot (one-shot)
-    // Protected by a 25s debounce so disconnecting manually never triggers spam loops.
+    // Page-lifecycle event-driven auto-invite (ZERO polling & NEVER connects when page is closed):
+    // Only invites the paired iPhone when at least one browser WebSocket page is open:
+    //  1) Browser page opens while no CarPlay session is active
+    //  2) Paired iPhone connects Bluetooth while browser page is already open
+    //  3) Phone joins F50 Wi-Fi while browser page is already open
+    // When all browser pages close, SessionHold waits 10s (allowing refreshes/fullscreen jumps)
+    // and then tears down the iPhone AirPlay session cleanly.
     if board_kind == "zte_f50" && manage_f50_bt {
         #[derive(Debug)]
         enum InviteTrigger {
-            BootOnce,
             BrowserOpened,
             BluetoothConnected(String),
-            WifiClientJoined(String),
+            WifiClientJoined,
         }
 
         let (trigger_tx, mut trigger_rx) = mpsc::channel::<InviteTrigger>(16);
@@ -557,8 +557,8 @@ async fn main() -> Result<()> {
                 }
                 last_mtime = mtime;
                 let current = read_dhcp_lease_macs(lease_path);
-                for mac in current.difference(&known_macs) {
-                    let _ = t_wifi.try_send(InviteTrigger::WifiClientJoined(mac.clone()));
+                if current.difference(&known_macs).next().is_some() {
+                    let _ = t_wifi.try_send(InviteTrigger::WifiClientJoined);
                 }
                 known_macs = current;
             }
@@ -572,13 +572,6 @@ async fn main() -> Result<()> {
             }
         });
 
-        // Trigger 4: One-shot gentle check 4s after boot
-        let t_boot = trigger_tx.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(4)).await;
-            let _ = t_boot.try_send(InviteTrigger::BootOnce);
-        });
-
         let ar_state = state.clone();
         let ar_last_dc = last_disconnect.clone();
         tokio::spawn(async move {
@@ -589,6 +582,11 @@ async fn main() -> Result<()> {
                     last_invite_at = None;
                     continue;
                 }
+                // STRICT PAGE-LIFECYCLE GATE: never connect to iPhone if no browser page is open!
+                let active_browsers = ar_state.session.lock().unwrap().active_clients();
+                if active_browsers == 0 {
+                    continue;
+                }
                 let (enabled, preferred_mac) = {
                     let p = ar_state.prefs.lock().unwrap();
                     (p.auto_reconnect, p.last_paired_mac.clone())
@@ -596,21 +594,17 @@ async fn main() -> Result<()> {
                 if !enabled {
                     continue;
                 }
-                // Respect manual disconnect cooldown for passive triggers
-                let is_passive = matches!(
-                    trigger,
-                    InviteTrigger::WifiClientJoined(_) | InviteTrigger::BootOnce
-                );
-                if is_passive {
+                // Respect manual disconnect cooldown for passive Wi-Fi triggers
+                if matches!(trigger, InviteTrigger::WifiClientJoined) {
                     if let Some(dc) = *ar_last_dc.lock().unwrap() {
                         if dc.elapsed() < Duration::from_secs(15) {
                             continue;
                         }
                     }
                 }
-                // 25s anti-spam debounce across all triggers
+                // 20s anti-spam debounce across triggers
                 if let Some(prev) = last_invite_at {
-                    if prev.elapsed() < Duration::from_secs(25) {
+                    if prev.elapsed() < Duration::from_secs(20) {
                         continue;
                     }
                 }
@@ -646,7 +640,7 @@ async fn main() -> Result<()> {
                 last_invite_at = Some(Instant::now());
                 let wifi_info = ar_state.wifi_info.lock().unwrap().clone();
                 let mfi = ar_state.mfi.clone();
-                info!(?trigger, %mac, "event-driven auto-invite: launching wireless CarPlay once");
+                info!(?trigger, %mac, active_browsers, "page-gated auto-invite: launching wireless CarPlay once");
                 let _ = tokio::time::timeout(
                     Duration::from_secs(18),
                     bluez::invite_iphone(dbus.as_deref(), &mac, wifi_info, mfi),
@@ -658,7 +652,7 @@ async fn main() -> Result<()> {
 
     let sup_state = state.clone();
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(3));
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
         loop {
             interval.tick().await;
             let thermal = sup_state.board.read_thermal().await;
@@ -669,7 +663,10 @@ async fn main() -> Result<()> {
                 coord.tick(Instant::now())
             };
             if expired {
-                info!("SessionHold grace period elapsed; upstream session returned to idle");
+                info!("no active browser page after SessionHold grace period; disconnecting iPhone CarPlay");
+                let _ = sup_state
+                    .airplay_cmd_tx
+                    .send(airplay_cp::server::AirPlayControlCommand::Disconnect);
             }
         }
     });

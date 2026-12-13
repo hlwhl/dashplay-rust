@@ -14,6 +14,7 @@
   const btnScan = document.getElementById("btn-scan");
   const btnAutoReconnect = document.getElementById("btn-auto-reconnect");
   const btnNight = document.getElementById("btn-night");
+  const btnDecode = document.getElementById("btn-decode");
   const btnVideoAllow = document.getElementById("btn-video-allow");
   const dpiButtons = Array.from(document.querySelectorAll(".dpi-btn"));
   const prefsNote = document.getElementById("prefs-note");
@@ -36,6 +37,14 @@
   let fullscreenStrategy = null;
   // "auto" | "dark" | "light"
   let nightPref = localStorage.getItem("dashplay_night_pref") || "auto";
+  // "auto" | "software" | "hardware" (auto falls back to software decode if Tesla D-gear pauses HW decoder)
+  let decodePref = localStorage.getItem("dashplay_decode_pref") || "auto";
+  let runtimeForceSoftware = false;
+  let lastCodecArgs = null; // { isH265, desc }
+  let lastWsRxMs = Date.now();
+  let lastDecodeFeedMs = 0;
+  let lastFrameOutMs = 0;
+  let framesFedSinceOut = 0;
   const darkMediaQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
   let autoReconnectEnabled = true;
   let currentWidthMm = 240;
@@ -177,15 +186,40 @@
     sendJson({ type: "request_keyframe" });
   }
 
-  function configureDecoder(isH265, descriptionBytes) {
+  function currentHardwareAccel() {
+    if (decodePref === "software" || (decodePref === "auto" && runtimeForceSoftware)) {
+      return "prefer-software";
+    }
+    if (decodePref === "hardware") {
+      return "prefer-hardware";
+    }
+    return "no-preference";
+  }
+
+  function updateDecodeButton() {
+    if (!btnDecode) return;
+    if (decodePref === "software") {
+      btnDecode.textContent = "解码: 软解(D挡)";
+    } else if (decodePref === "hardware") {
+      btnDecode.textContent = "解码: 硬解";
+    } else {
+      btnDecode.textContent = runtimeForceSoftware ? "解码: 自动(已切软解)" : "解码: 自动";
+    }
+  }
+
+  function configureDecoder(isH265, descriptionBytes, forceReinit = false) {
     if (!("VideoDecoder" in window)) {
       overlayMsg.textContent = "当前页面不是安全上下文（请使用 HTTPS 域名或 :18443 端口访问以启用 WebCodecs）";
       return null;
     }
-    const key = bytesKey(isH265, descriptionBytes);
+    if (descriptionBytes && descriptionBytes.byteLength > 0) {
+      lastCodecArgs = { isH265, desc: new Uint8Array(descriptionBytes) };
+    }
+    const accel = currentHardwareAccel();
+    const key = `${bytesKey(isH265, descriptionBytes)}:${accel}`;
     // CRITICAL: iPhone repeats identical VideoConfig with every IDR keyframe!
     // Never tear down a running decoder when config is unchanged.
-    if (decoder && decoder.state === "configured" && lastConfigKey === key) {
+    if (!forceReinit && decoder && decoder.state === "configured" && lastConfigKey === key) {
       return decoder;
     }
     if (decoder) {
@@ -197,6 +231,8 @@
       output(frame) {
         const isFirstFrame = !hasVideoFrame;
         hasVideoFrame = true;
+        lastFrameOutMs = Date.now();
+        framesFedSinceOut = 0;
         idleHint.classList.add("hidden");
         if (isFirstFrame) {
           applyNightMode();
@@ -214,7 +250,8 @@
           fpsWindowStart = now;
         }
         const fpsSuffix = currentFps > 0 ? ` · ${currentFps}fps` : "";
-        statusPill.textContent = `CarPlay 运行中 (${frame.displayWidth}×${frame.displayHeight}${fpsSuffix})`;
+        const decTag = accel === "prefer-software" ? " · SW" : "";
+        statusPill.textContent = `CarPlay 运行中 (${frame.displayWidth}×${frame.displayHeight}${fpsSuffix}${decTag})`;
         if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
           canvas.width = frame.displayWidth;
           canvas.height = frame.displayHeight;
@@ -229,16 +266,23 @@
         lastConfigKey = null;
         try { decoder.close(); } catch (_) {}
         decoder = null;
+        if (decodePref === "auto" && !runtimeForceSoftware) {
+          runtimeForceSoftware = true;
+          updateDecodeButton();
+        }
         requestKeyframeThrottled();
       },
     });
-    const cfg = { codec, optimizeForLatency: true };
+    const cfg = { codec, optimizeForLatency: true, hardwareAcceleration: accel };
     if (descriptionBytes && descriptionBytes.byteLength > 0) {
       cfg.description = descriptionBytes;
     }
     decoder.configure(cfg);
     lastConfigKey = key;
     awaitingKeyFrame = true;
+    framesFedSinceOut = 0;
+    lastFrameOutMs = Date.now();
+    updateDecodeButton();
     return decoder;
   }
 
@@ -262,18 +306,40 @@
 
     if (awaitingKeyFrame && !isKey) return;
     if (!decoder || decoder.state !== "configured") {
-      configureDecoder(isH265, null);
+      configureDecoder(isH265, lastCodecArgs ? lastCodecArgs.desc : null);
     }
     if (!decoder) return;
-    awaitingKeyFrame = false;
 
-    decoder.decode(
-      new EncodedVideoChunk({
-        type: isKey ? "key" : "delta",
-        timestamp,
-        data: payload,
-      })
-    );
+    // Prevent Tesla Chromium VideoDecoder queue backpressure deadlock while driving
+    if (decoder.decodeQueueSize >= 8) {
+      console.warn("VideoDecoder queue backed up; resetting and requesting IDR");
+      awaitingKeyFrame = true;
+      lastConfigKey = null;
+      configureDecoder(isH265, lastCodecArgs ? lastCodecArgs.desc : null, true);
+      requestKeyframeThrottled();
+      if (!isKey) return;
+    } else if (decoder.decodeQueueSize >= 4 && !isKey) {
+      return;
+    }
+
+    awaitingKeyFrame = false;
+    lastDecodeFeedMs = Date.now();
+    framesFedSinceOut++;
+
+    try {
+      decoder.decode(
+        new EncodedVideoChunk({
+          type: isKey ? "key" : "delta",
+          timestamp,
+          data: payload,
+        })
+      );
+    } catch (e) {
+      console.warn("decoder.decode threw:", e);
+      awaitingKeyFrame = true;
+      lastConfigKey = null;
+      requestKeyframeThrottled();
+    }
   }
 
   function connectWs() {
@@ -282,6 +348,7 @@
     ws.binaryType = "arraybuffer";
 
     ws.onopen = () => {
+      lastWsRxMs = Date.now();
       statusPill.textContent = "盒子已连接 · 等待 CarPlay 画面";
       awaitingKeyFrame = true;
       reportViewport();
@@ -289,6 +356,7 @@
     };
 
     ws.onmessage = (ev) => {
+      lastWsRxMs = Date.now();
       if (typeof ev.data === "string") {
         const msg = JSON.parse(ev.data);
         if (msg.type === "hello") {
@@ -536,6 +604,22 @@
     try { localStorage.setItem("dashplay_night_pref", nightPref); } catch (_) {}
     applyNightMode();
   });
+
+  if (btnDecode) {
+    btnDecode.addEventListener("click", () => {
+      decodePref = decodePref === "auto" ? "software" : (decodePref === "software" ? "hardware" : "auto");
+      runtimeForceSoftware = false;
+      try { localStorage.setItem("dashplay_decode_pref", decodePref); } catch (_) {}
+      updateDecodeButton();
+      if (lastCodecArgs) {
+        configureDecoder(lastCodecArgs.isH265, lastCodecArgs.desc, true);
+        requestKeyframeThrottled();
+      }
+      prefsNote.textContent = decodePref === "software"
+        ? "已切换软解（prefer-software），可防止特斯拉 D 挡硬件解码被暂停"
+        : (decodePref === "hardware" ? "已切换硬件解码" : "已切换自动解码（D 挡卡住 2.5 秒自动切软解）");
+    });
+  }
 
   function renderPrefsUi() {
     btnAutoReconnect.textContent = autoReconnectEnabled ? "自动重连: 开" : "自动重连: 关";
@@ -871,8 +955,52 @@
     if (document.activeElement && document.activeElement.blur) {
       document.activeElement.blur();
     }
+    if (hasVideoFrame) requestKeyframeThrottled();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      sendJson({ type: "ping" });
+      if (hasVideoFrame) requestKeyframeThrottled();
+    }
   });
   window.addEventListener("resize", reportViewport);
+
+  // Dead-socket heartbeat + Tesla D-gear VideoDecoder stall auto-recovery watchdog
+  setInterval(() => {
+    const now = Date.now();
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      sendJson({ type: "ping" });
+      if (now - lastWsRxMs > 7000) {
+        console.warn("WebSocket silent >7s; forcing reconnect");
+        try { ws.close(); } catch (_) {}
+        return;
+      }
+      // If frames are actively arriving over WS, but VideoDecoder stopped outputting (Tesla D-gear HW pause),
+      // auto-switch to software decoding and immediately request a fresh IDR keyframe!
+      if (
+        decoder &&
+        framesFedSinceOut >= 6 &&
+        now - lastDecodeFeedMs < 2000 &&
+        now - lastFrameOutMs > 2500
+      ) {
+        console.warn("VideoDecoder stalled while frames arriving; switching to software decode & resetting");
+        if (decodePref === "auto" && !runtimeForceSoftware) {
+          runtimeForceSoftware = true;
+          updateDecodeButton();
+        }
+        if (lastCodecArgs) {
+          configureDecoder(lastCodecArgs.isH265, lastCodecArgs.desc, true);
+        } else {
+          lastConfigKey = null;
+          try { decoder.close(); } catch (_) {}
+          decoder = null;
+        }
+        framesFedSinceOut = 0;
+        lastFrameOutMs = now;
+        requestKeyframeThrottled();
+      }
+    }
+  }, 2000);
 
   connectWs();
   refreshStatus();
@@ -880,6 +1008,7 @@
   refreshTls();
   refreshPrefs();
   updateNightButton();
+  updateDecodeButton();
   setInterval(refreshStatus, 5000);
   setInterval(() => {
     if (!overlay.classList.contains("hidden")) {
