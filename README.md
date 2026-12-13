@@ -1,61 +1,118 @@
+<div align="center">
+
 # dashplay-rust
 
-**纯 Rust 编写的无线 CarPlay 浏览器投屏接收端，首期专为「中兴 F50（MU300 / OpenWrt 25.12）+ 特斯拉车机浏览器」深度优化，同时通过 5 大 Trait 抽象留足多车型与多硬件扩展空间。**
+**Ultra-fast, pure-Rust wireless Apple CarPlay receiver for the Tesla in-car browser & OpenWrt (ZTE F50 / ARM64).**
 
-## 中兴 F50 真机实测效率对比
+<p>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-| 指标 | Java 21 JRE + Python 方案 | **dashplay-rust（v0.2.0 实测）** |
+[![CI](https://github.com/hlwhl/dashplay-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/hlwhl/dashplay-rust/actions/workflows/ci.yml)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
+[![Language: Rust](https://img.shields.io/badge/Rust-2021-orange.svg)](https://www.rust-lang.org/)
+[![Binary: ~4.5 MB](https://img.shields.io/badge/ARM64%20musl-~4.5%20MB-brightgreen.svg)](#real-hardware-benchmarks-zte-f50)
+[![RAM: ~4 MB](https://img.shields.io/badge/VmRSS-~4%20MB-brightgreen.svg)](#real-hardware-benchmarks-zte-f50)
+[![Video: 60fps WebCodecs](https://img.shields.io/badge/WebCodecs-60fps%20H.264-purple.svg)](#key-features)
+
+</div>
+
+---
+
+**dashplay-rust** turns an inexpensive 5G OpenWrt pocket router (such as the **ZTE F50 / MU300**) into a rock-solid, zero-JVM, zero-Python **wireless Apple CarPlay bridge** for the **Tesla browser** (Model 3 / Y / S / X) — streaming up to **60fps hardware-decoded H.264 video via WebCodecs** over HTTPS/WSS with **2-finger pinch-to-zoom**, **hands-free event-driven auto-connect**, **automatic tunnel dark mode**, and **Tesla fullscreen support**.
+
+Built around **5 clean Rust traits** (`VehicleProfile`, `BoardHal`, `MfiProvider`, `AudioSink`, `Transport`), it is Tesla-first today while staying cleanly extensible for other vehicles, boards, and transports.
+
+---
+
+## Real-Hardware Benchmarks (ZTE F50)
+
+Measured live on a **ZTE F50 (Unisoc T760 / OpenWrt 25.12 / vendor Linux 5.4 kernel)** with an iPhone connected over 5 GHz wireless CarPlay:
+
+| Metric | Java 21 JRE + Python Stack | **dashplay-rust (static ARM64 musl)** |
 | :--- | :--- | :--- |
-| **二进制 / 运行时体积** | ~225 MB（Temurin JRE + Python） | **3.4 MB**（单文件静态 musl 二进制，零外部依赖） |
-| **F50 常驻内存（VmRSS）** | ~200–380 MB（含 JVM GC 开销） | **2.9 MB（2,976 kB）** |
-| **冷启动到全部服务就绪** | ~15–40 秒 | **~2 秒**（含 Marlin3 硬件蓝牙初始化与 `hci0` 上电） |
-| **无线 CarPlay 协议栈** | Kotlin/JVM + Python `bt-bridge` | **100% 纯 Rust**（SRP-6a / HAP / MFiSAP / ChaCha20 / iAP2 / BlueZ D-Bus / mDNS / TLS） |
+| **Binary / Runtime Footprint** | ~225 MB (Temurin JRE + Python) | **~4.5 MB** (single static binary, zero external runtime) |
+| **Resident Memory (`VmRSS`)** | ~200–380 MB (JVM heap + GC) | **~4 MB** |
+| **Cold Boot to Ready** | ~15–40 s | **~2–4 s** (incl. Marlin3 Bluetooth bringup & `hci0` power-on) |
+| **Wireless CarPlay Stack** | Kotlin/JVM + Python `bt-bridge` | **100% Pure Rust** (SRP-6a, HAP, MFiSAP, ChaCha20, iAP2, BlueZ D-Bus, mDNS, ACME TLS) |
+| **Idle CPU & Thermals** | Continuous GC & polling | Zero-polling event-driven design + Unisoc T760 `apcpu*` thermal guard (75°C / 82°C) |
 
-## 核心特性
+---
 
-- **完整纯 Rust CarPlay 协议栈**：
-  - mDNS `_airplay._tcp` 广播、AirPlay RTSP `:7000`、SRP-6a (`Pair-Setup`)、X25519+Ed25519 (`Pair-Verify`)、MFiSAP (`/auth-setup`)、ChaCha20-Poly1305 加密控制与事件通道、NTP 时钟同步、128 字节 `ScreenStream` ChaCha20 解密与 Annex-B 原地转换、HID 2 指多点触控、`LagGate` IDR 关键帧恢复。
-  - 纯 Rust 蓝牙 iAP2 链路层 (`0xFF5A`) + CSM (`0x4040`) + `zbus` 原生对接 F50 私有 BlueZ 5.83 D-Bus。
-  - 离线 MFi 认证支持自动识别 **P-256 ECDSA（MFi v3，64 字节裸签名）** 与 **RSA（MFi v2）**。
-- **原生接管中兴 F50 5.4 老内核蓝牙（零 Python）**：内置 `modprobe sprdbt_tty` + `mu300-bt-init` + 独立 `/opt/dashplay-rust-bluez`（避免拉入 6.12 内核模块），并精准扫描 Unisoc T760 `apcpu*` 热区实现 75°C / 82°C 过热保护。
-- **特斯拉全屏专项支持**：
-  - 内置可配置的全屏跳转链（国内默认 `腾讯视频 → 1905`、海外 `YouTube` 及自定义模板）；
-  - **10 秒 WSS 会话保持（`SessionHold`）**：点击全屏跳转重载页面期间，F50 与 iPhone 的 AirPlay 连接不断开，跳回全屏页后立即下发 `forceKeyFrame` 秒恢复画面；
-  - 音频全部走特斯拉原车蓝牙（不宣告网页音频流，避免行车有声横幅触发反复重协商）；画布不可聚焦防止误弹特斯拉屏幕键盘。
-- **双端口 HTTP/HTTPS 网关**：`:18080` 提供蓝牙扫描/配对/连接管理页与 `/status.json`，`:18443` 自带 `rustls` + `rcgen` TLS（满足 WebCodecs 安全上下文要求）。
-- **五大 Trait 扩展架构**：`VehicleProfile`、`BoardHal`、`Transport`、`AudioSink`、`MfiProvider`，后续可扩展通用车机网页出声、N1/玩客云、有线 CarPlay 与硬件 MFi 芯片。
+## Key Features
 
-## Workspace 结构
+### Pure-Rust Wireless CarPlay Protocol Stack
+- **Complete AirPlay CarPlay Receiver (`:7000`)**: mDNS `_airplay._tcp`, SRP-6a (`Pair-Setup`), X25519 + Ed25519 (`Pair-Verify`), MFiSAP (`/auth-setup`), ChaCha20-Poly1305 encrypted control & reverse event channels, NTP clock sync, 128-byte `ScreenStream` ChaCha20 decryption, native AVCC passthrough to WebCodecs, and `LagGate` IDR keyframe recovery.
+- **Pure-Rust iAP2 over Classic Bluetooth (`zbus` + BlueZ)**: iAP2 Link Layer (`0xFF5A`), CSM (`0x4040`), wireless Wi-Fi handoff (`0x5703` / `0x4301`), auto-confirming `DisplayYesNo` BlueZ `Agent1`, and immediate RFCOMM handoff release so iPhone audio stays on Tesla's native Bluetooth.
+- **Offline MFi Signer**: Auto-detects **P-256 ECDSA (MFi v3, raw 64-byte prehash signature)** and **RSA (MFi v2)**. *(No Apple MFi keys or certificates are bundled in this repository.)*
+
+### Built for Real-World Tesla Driving
+- **60fps Low-Latency WebCodecs & Aspect-Ratio Aware Touch**: Preserves native video aspect ratio (`object-fit: contain`), adapts CarPlay stream resolution dynamically to the browser viewport, and maps touch coordinates accurately inside the rendered video rectangle.
+- **2-Finger Multi-Touch Pinch-to-Zoom**: Full 12-byte HID multitouch report with stable finger slots (`0` & `1`) for smooth pinch-to-zoom in Apple Maps, Amap (高德), and Baidu Maps.
+- **Event-Driven Hands-Free Auto-Invite (Zero Polling)**: Automatically sends a single polite iAP2 wireless CarPlay invitation (with 25s anti-spam debounce) when:
+  1. Your paired iPhone connects to F50 Bluetooth (BlueZ D-Bus `PropertiesChanged` signal),
+  2. A phone joins F50 Wi-Fi (mtime-gated `/tmp/dhcp.leases` watch), or
+  3. You open the CarPlay page in the Tesla browser while idle.
+- **Automatic Day / Night Mode Sync**: Follows `prefers-color-scheme: dark` automatically so CarPlay maps switch to dark mode in tunnels and at night (with manual override: `Auto / Dark / Light`).
+- **Display Density (DPI) Presets**: Switch CarPlay icon & font scale (`Large 175mm` / `Standard 240mm` / `Compact Wide 320mm`) from the web settings UI.
+- **Clean Unobstructed Canvas**: Top HUD automatically fades out 2 seconds after video starts (refreshing brings HUD back for 2 seconds whenever you want settings or fullscreen).
+- **Tesla Fullscreen + 10s `SessionHold`**: Configurable redirect presets (CN `v.qq.com → 1905`, Global `youtube.com/redirect`, custom template, or native HTML5 fullscreen on desktop browsers) with a 10-second `SessionHold` + cached IDR keyframe for instant resume without re-pairing.
+- **Native Car Bluetooth Audio**: Advertises no AirPlay audio output by default so music, calls, steering-wheel controls, and navigation prompts stay 100% on Tesla's native Bluetooth with zero browser-background dropouts.
+
+### Zero-Friction HTTPS & Non-Invasive ZTE F50 Networking
+- **Built-in RFC 8555 ACME v2 Let's Encrypt + DuckDNS Client**: Enter your DuckDNS subdomain & token once in the Web UI to automatically issue a trusted Let's Encrypt certificate, hot-reload `tokio-rustls`, and configure local `dnsmasq` DNS — **no port numbers and no certificate warnings** (`https://<your-domain>.duckdns.org/`).
+- **Non-Invasive CGNAT VIP (`100.96.0.2`)**: Tesla's browser blocks `192.168.x.x` private IPs. `dashplay-tesla-net` attaches a secondary CGNAT VIP `100.96.0.2/32` on `br-lan` with an isolated `nftables` redirect (`:443 → :18443`, `:80 → :18080`), leaving your primary LAN (`192.168.x.x`) and LuCI completely untouched.
+- **Native Marlin3 Bluetooth on Vendor 5.4 Kernel**: Loads `sprdbt_tty`, runs `mu300-bt-init`, and launches an isolated `/opt/dashplay-rust-bluez` runtime without pulling incompatible OpenWrt 6.12 kernel modules.
+- **Experimental iOS 26.4+ / iOS 27 CarPlay Video Playback**: Includes `videoPlayback` negotiation, `videoPlaybackInfo.featuresEx`, Stream 130 (`PlaybackV2`) command handling, zero-buffer HTTP/HLS stream proxy (`/api/video/proxy`), and a browser `<video>` player layer.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  iPhone["iPhone (iOS CarPlay)"] <-->|"1. Classic BT iAP2 (zbus/BlueZ)"| F50["ZTE F50 · dashplay-rust (~4MB RAM)"]
+  iPhone <-->|"2. 5GHz Wi-Fi AirPlay RTSP :7000 + ChaCha20 H.264"| F50
+  F50 <-->|"3. HTTPS/WSS (100.96.0.2:443 · Let's Encrypt)"| Tesla["Tesla Browser (60fps WebCodecs + 2-Finger Touch)"]
+  iPhone <-->|"4. Native Car Bluetooth (Music / Calls / Nav Audio)"| TeslaAudio["Tesla Audio System"]
+```
+
+### Workspace Layout
 
 ```text
 dashplay-rust/
 ├── crates/
-│   ├── core-traits/       # 5 大核心 Trait 与统一状态模型
-│   ├── vehicle-profiles/  # TeslaProfile（含全屏跳转策略）与 GenericBrowserProfile
-│   ├── board-hal/         # ZteF50Board（原生 Marlin3 蓝牙拉起 + apcpu 温控）与 DevHostBoard
-│   ├── mfi-auth/          # 离线 P-256 / RSA 预哈希签名实现（不含任何密钥）
-│   ├── airplay-cp/        # SRP-6a / PairSetup / PairVerify / MFiSAP / RTSP / ScreenStream / HID / NTP / mDNS
-│   ├── iap2-bt/           # iAP2 链路层 / CSM / 无线 Wi-Fi 下发 / zbus BlueZ D-Bus
-│   └── web-stream/        # axum HTTP+HTTPS/WSS 零拷贝转发、SessionHold、内嵌 WebCodecs 前端
-├── bin/dashplay-rust/     # 主程序入口、配置加载与 Supervisor
-├── packaging/openwrt/     # OpenWrt procd 启动脚本与特斯拉网段一键切换脚本
-└── scripts/               # Zig ARM64 musl 交叉编译脚本
+│   ├── core-traits/       # 5 extensibility traits (VehicleProfile, BoardHal, MfiProvider, AudioSink, Transport)
+│   ├── vehicle-profiles/  # TeslaProfile (fullscreen redirect chains, SessionHold) & GenericBrowserProfile
+│   ├── board-hal/         # ZteF50Board (native Marlin3 BT bringup + T760 apcpu thermal monitor) & DevHostBoard
+│   ├── mfi-auth/          # Offline P-256 ECDSA (MFi v3) & RSA (MFi v2) signer (no keys bundled)
+│   ├── airplay-cp/        # SRP-6a, PairSetup/Verify, MFiSAP, RTSP, ScreenStream, 2-finger HID, NTP, mDNS, Video PlaybackV2
+│   ├── iap2-bt/           # iAP2 Link/CSM, wireless Wi-Fi handoff, BlueZ D-Bus Agent1 & connect signal watcher
+│   ├── acme-dns/          # Pure-Rust RFC 8555 Let's Encrypt DNS-01 client for DuckDNS + OpenWrt dnsmasq mapping
+│   └── web-stream/        # Axum HTTP/HTTPS/WSS gateway, HotReloadTls, HLS/MP4 proxy, embedded WebCodecs UI
+├── bin/dashplay-rust/     # CLI, TOML config loader, event-driven auto-invite & thermal supervisor
+├── packaging/openwrt/     # OpenWrt procd init script & non-invasive Tesla VIP/Wi-Fi helper
+└── scripts/               # Zig ARM64 musl cross-compilation wrappers
 ```
 
-## 中兴 F50（MU300 OpenWrt 25.12）快速部署
+---
 
-### 1. 交叉编译静态二进制（macOS / Linux）
+## Quick Start (ZTE F50 · OpenWrt 25.12)
+
+### 1. Cross-Compile Static ARM64 musl Binary (macOS / Linux)
+
+Requires Rust + [Zig](https://ziglang.org/) (used as the cross C compiler/linker):
 
 ```bash
 rustup target add aarch64-unknown-linux-musl
 RUSTFLAGS="-C link-self-contained=no" \
-  CC_aarch64_unknown_linux_musl=$PWD/scripts/zig-cc-aarch64-musl.sh \
-  AR_aarch64_unknown_linux_musl=$PWD/scripts/zig-ar.sh \
-  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=$PWD/scripts/zig-cc-aarch64-musl.sh \
-  cargo build --release --target aarch64-unknown-linux-musl --bin dashplay-rust
+  CC_aarch64_unknown_linux_musl="$PWD/scripts/zig-cc-aarch64-musl.sh" \
+  AR_aarch64_unknown_linux_musl="$PWD/scripts/zig-ar.sh" \
+  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$PWD/scripts/zig-cc-aarch64-musl.sh" \
+  cargo build --release --target aarch64-unknown-linux-musl -p dashplay-rust
 ```
 
-### 2. 通过 ADB 推送并安装到 F50
+### 2. Install on ZTE F50 via ADB
 
 ```bash
 adb push target/aarch64-unknown-linux-musl/release/dashplay-rust /usr/bin/dashplay-rust
@@ -63,33 +120,49 @@ adb push packaging/openwrt/dashplay-rust.init /etc/init.d/dashplay-rust
 adb push packaging/openwrt/dashplay-tesla-net.sh /usr/bin/dashplay-tesla-net
 adb shell 'chmod +x /usr/bin/dashplay-rust /etc/init.d/dashplay-rust /usr/bin/dashplay-tesla-net'
 
-# 初始化独立 BlueZ 运行时（国内可指定中科大镜像加速）
-adb shell 'DASHPLAY_OPENWRT_MIRROR=https://mirrors.ustc.edu.cn/openwrt /usr/bin/dashplay-rust --setup-f50-bluez'
+# Populate isolated BlueZ runtime in /opt/dashplay-rust-bluez (safe on vendor 5.4 kernel)
+# Mainland China mirror example: DASHPLAY_OPENWRT_MIRROR=https://mirrors.ustc.edu.cn/openwrt
+adb shell '/usr/bin/dashplay-rust --setup-f50-bluez'
 ```
 
-### 3. 放入自备的 CarPlay 认证文件并启动
+### 3. Provide Your Own MFi Identity & Start Service
 
-将你自备的 `identity.pk8` 与 `certificate.p7b` 放入 F50 的 `/opt/dashplay-rust/identity/offline-mfi/` 目录，然后启动服务：
+Place your legally obtained `identity.pk8` and `certificate.p7b` in `/opt/dashplay-rust/identity/offline-mfi/` on the F50, then enable the service:
 
 ```bash
 adb shell '/etc/init.d/dashplay-rust enable && /etc/init.d/dashplay-rust restart'
 ```
 
-### 4. 上车切换特斯拉兼容网段（100.96.0.1/24 + CN 5GHz 信道 149）
+### 4. Issue Trusted HTTPS Certificate (Recommended for Tesla)
 
-特斯拉浏览器拒绝 `192.168.x.x` 私网地址，且国行车机常只识别 5 GHz 149–165 信道。准备上车使用时可执行（会自动备份原配置，随时可 `revert` 还原）：
+1. Open `http://<f50-ip>:18080/` from your PC/phone browser.
+2. Under **DuckDNS HTTPS Certificate**, enter your free [DuckDNS](https://www.duckdns.org/) subdomain and token, then click **Save & Issue**.
+3. Within ~25 seconds, `dashplay-rust` obtains a real **Let's Encrypt** certificate, hot-reloads TLS, and maps `<subdomain>.duckdns.org` locally to the Tesla-compatible VIP `100.96.0.2:443`.
+
+### 5. In-Car Tesla Setup & Best Practices
+
+- *(Mainland China Teslas only)* If the car doesn't see the F50's 5 GHz SSID on channel 36, switch to China channel 149:
+  ```bash
+  adb shell '/usr/bin/dashplay-tesla-net wifi-cn'
+  # Restore original Wi-Fi settings anytime:
+  # adb shell '/usr/bin/dashplay-tesla-net wifi-revert'
+  ```
+- Connect Tesla Wi-Fi to your F50 and check **"Remain connected in Drive"**.
+- Keep your iPhone connected to **Tesla's native Bluetooth** for all audio (music, phone calls, steering wheel controls, and navigation prompts).
+- Open `https://<your-subdomain>.duckdns.org/` in the Tesla browser (bookmark it!). Opening the page automatically invites your paired iPhone over Bluetooth — CarPlay appears in ~2 seconds with the HUD auto-hiding cleanly after 2 seconds.
+
+---
+
+## Running Unit Tests
 
 ```bash
-adb shell '/usr/bin/dashplay-tesla-net apply'
-# 恢复原家庭/调试网络配置：
-# adb shell '/usr/bin/dashplay-tesla-net revert'
+cargo test --workspace
 ```
 
-上车后：
-1. 特斯拉连接 F50 Wi-Fi 并勾选 **「行驶中保持连接」**；iPhone 连接特斯拉原车蓝牙并选为媒体源。
-2. 打开 `http://100.96.0.1:18080/`（或 `https://dashplay.lan:18443/`）在「蓝牙 / 设置」里配对并连接 iPhone。
-3. 画面显示后可点击右上角 **「特斯拉全屏」** 体验无地址栏全屏（跳转期间自动保持会话）。
+---
 
-## 开源协议与免责声明
+## License & Disclaimer
 
-本项目基于 **GNU GPL-3.0** 协议开源，详见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。本仓库**不包含任何 Apple MFi 私钥/证书或厂商原厂固件**，亦与 Apple、Tesla、ZTE 无关。
+- Licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+- This repository contains **zero proprietary Apple MFi keys, certificates, or vendor firmware binaries**.
+- Apple, CarPlay, AirPlay, Tesla, and ZTE are trademarks of their respective owners. This is an independent open-source project not affiliated with or endorsed by any of them.
