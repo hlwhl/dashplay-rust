@@ -7,7 +7,6 @@ use airplay_cp::session::SessionCoordinator;
 use airplay_cp::video_playback::VideoPlaybackState;
 use anyhow::Result;
 use board_hal::f50_bluetooth::{setup_private_bluez, start_f50_bluetooth};
-use board_hal::f50_wifi::{self, ChannelAction};
 use board_hal::{DevHostBoard, ZteF50Board, F50_BLUEZ_ROOT};
 use clap::Parser;
 use core_traits::{AudioMode, BoardHal, MfiProvider, ThermalAction, ThermalStatus, VehicleProfile};
@@ -722,80 +721,6 @@ async fn main() -> Result<()> {
                     bluez::invite_iphone(dbus.as_deref(), &mac, wifi_info, mfi),
                 )
                 .await;
-            }
-        });
-    }
-
-    // Single-radio Wi-Fi channel alignment for ZTE F50:
-    // - When Wi-Fi repeater (`sta0`) is connected on 5GHz channel C, align AP (`wlan0`) to C
-    //   so AP+STA share one channel with zero MCC Block-ACK timeouts.
-    // - When repeater is disabled or disconnected >= 15s, unlock `wireless.radio0.channel` back to `auto`.
-    // - Always keep `wifi_info.channel` synced to `wlan0`'s real live channel for faster iAP2 handoff.
-    if board_kind == "zte_f50" {
-        let wf_state = state.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(8));
-            let mut disconnected_since: Option<Instant> = None;
-            loop {
-                ticker.tick().await;
-                let airplay_busy = wf_state.airplay_connected.load(Ordering::Relaxed);
-                let prev_disc = disconnected_since;
-                let res = tokio::task::spawn_blocking(move || {
-                    let ap_live = f50_wifi::read_live_ap_channel("wlan0");
-                    let sta_ch = f50_wifi::read_live_sta_5g_channel("sta0");
-                    let rep_en = f50_wifi::is_repeater_enabled();
-                    let uci_ch = f50_wifi::read_uci_radio0_channel().unwrap_or_else(|| "auto".into());
-                    let next_disc = if sta_ch.is_some() {
-                        None
-                    } else {
-                        Some(prev_disc.unwrap_or_else(Instant::now))
-                    };
-                    let disc_secs = next_disc.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                    let action = f50_wifi::decide_channel_action(
-                        sta_ch,
-                        rep_en,
-                        &uci_ch,
-                        ap_live,
-                        disc_secs,
-                    );
-                    match action {
-                        ChannelAction::AlignTo(ch) => {
-                            info!(
-                                sta_ch = ch,
-                                ap_live = ?ap_live,
-                                uci_ch = %uci_ch,
-                                "Wi-Fi repeater active on 5GHz; aligning radio0 AP channel to eliminate MCC stutter"
-                            );
-                            let ch_str = ch.to_string();
-                            f50_wifi::apply_radio0_channel(&ch_str, true);
-                        }
-                        ChannelAction::UnlockAuto => {
-                            info!(
-                                rep_en,
-                                disc_secs,
-                                uci_ch = %uci_ch,
-                                reload_now = !airplay_busy,
-                                "Wi-Fi repeater inactive; unlocking radio0 channel back to auto"
-                            );
-                            f50_wifi::apply_radio0_channel("auto", !airplay_busy);
-                        }
-                        ChannelAction::NoOp => {}
-                    }
-                    let final_ap = f50_wifi::read_live_ap_channel("wlan0").or(ap_live);
-                    (final_ap, next_disc)
-                })
-                .await;
-
-                if let Ok((live_ch, next_disc)) = res {
-                    disconnected_since = next_disc;
-                    if let Some(ch) = live_ch {
-                        let mut wi = wf_state.wifi_info.lock().unwrap();
-                        if wi.channel != ch {
-                            info!(old_ch = wi.channel, new_ch = ch, "updated iAP2 advertised Wi-Fi channel to live wlan0 channel");
-                            wi.channel = ch;
-                        }
-                    }
-                }
             }
         });
     }
