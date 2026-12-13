@@ -1,6 +1,6 @@
 (() => {
   const canvas = document.getElementById("carplay-canvas");
-  const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true }) || canvas.getContext("2d");
+  const ctx = canvas.getContext("2d", { alpha: false }) || canvas.getContext("2d");
   const hud = document.getElementById("hud");
   const statusPill = document.getElementById("status-pill");
   const overlay = document.getElementById("overlay");
@@ -970,13 +970,13 @@
   function scheduleThrottledTouchMove() {
     const now = performance.now();
     const elapsed = now - lastTouchMoveSentMs;
-    if (elapsed >= 16) {
+    if (elapsed >= 12) {
       sendMultiTouchSnapshot();
     } else if (!pendingTouchMoveTimer) {
       pendingTouchMoveTimer = setTimeout(() => {
         pendingTouchMoveTimer = null;
         if (activeTouches.size > 0) sendMultiTouchSnapshot();
-      }, 16 - elapsed);
+      }, 12 - elapsed);
     }
   }
 

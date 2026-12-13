@@ -631,11 +631,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
         if let Message::Text(text) = msg {
             match serde_json::from_str::<ClientMessage>(&text) {
                 Ok(ClientMessage::Viewport(vp)) => {
-                    let (mut w, mut h) = vp.stream_dimensions();
-                    // Fit within 1920x1080 while strictly preserving the browser's exact aspect ratio (8px aligned for H.264)
-                    let scale = (1920.0f32 / w as f32).min(1080.0f32 / h as f32).min(1.0);
-                    w = (((w as f32 * scale).round() as u32) & !7).max(640);
-                    h = (((h as f32 * scale).round() as u32) & !7).max(480);
+                    let (w, h) = compute_stream_dimensions(vp);
                     info!(?vp, stream_w = w, stream_h = h, "received browser viewport update");
                     *state.last_viewport.lock().unwrap() = Some(vp);
                     {
@@ -713,4 +709,56 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
         coord.on_client_disconnected();
     }
     info!("browser WebSocket client disconnected");
+}
+
+/// Computes crisp Retina-grade H.264 stream dimensions preserving the browser's exact aspect ratio.
+/// Targets ~2.16M pixels (safely within H.264 Level 4.2's 8704-macroblock 60fps ceiling) so even
+/// dpr=1.0 browsers (such as Tesla MCU2/MCU3) trigger Apple CarPlay's @2x HiDPI UI rendering.
+pub fn compute_stream_dimensions(vp: ViewportSize) -> (u32, u32) {
+    let css_w = vp.css_width.max(320) as f32;
+    let css_h = vp.css_height.max(240) as f32;
+    let aspect = css_w / css_h;
+
+    const TARGET_AREA: f32 = 2_160_000.0;
+    const MAX_W: f32 = 1920.0;
+    const MAX_H: f32 = 1408.0;
+
+    let mut w = (TARGET_AREA * aspect).sqrt();
+    let mut h = (TARGET_AREA / aspect).sqrt();
+    let clamp_scale = (MAX_W / w).min(MAX_H / h).min(1.0);
+    w *= clamp_scale;
+    h *= clamp_scale;
+
+    let w_aligned = ((w.round() as u32) & !7).clamp(640, 1920);
+    let h_aligned = ((h.round() as u32) & !7).clamp(480, 1408);
+    (w_aligned, h_aligned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_retina_stream_dimensions_preserving_aspect_ratio() {
+        // Tesla fullscreen 16:9 -> exact 1920x1080
+        let (w1, h1) = compute_stream_dimensions(ViewportSize {
+            css_width: 1920,
+            css_height: 1080,
+            device_pixel_ratio: 1.0,
+            screen_width: 1920,
+            screen_height: 1080,
+        });
+        assert_eq!((w1, h1), (1920, 1080));
+
+        // Near-square dpr=1.0 viewport scales up to crisp HiDPI (>160 PPI at 240mm) within H.264 L4.2
+        let (w2, h2) = compute_stream_dimensions(ViewportSize {
+            css_width: 1024,
+            css_height: 932,
+            device_pixel_ratio: 1.0,
+            screen_width: 2560,
+            screen_height: 1440,
+        });
+        assert_eq!((w2, h2), (1536, 1400));
+        assert!((w2 / 16) * (h2 / 16) <= 8704);
+    }
 }
