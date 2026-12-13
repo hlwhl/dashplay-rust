@@ -1,4 +1,5 @@
 pub mod f50_bluetooth;
+pub mod f50_wifi;
 
 use async_trait::async_trait;
 use core_traits::{BluetoothBackendConfig, BoardHal, ThermalAction, ThermalStatus};
