@@ -325,6 +325,8 @@ async fn main() -> Result<()> {
         device_name: "DashPlay-Rust".into(),
         device_id: active_bt_mac.clone(),
         bt_mac: active_bt_mac.clone(),
+        width_pixels: initial_prefs.last_stream_width.unwrap_or(1280).clamp(640, 1920),
+        height_pixels: initial_prefs.last_stream_height.unwrap_or(720).clamp(480, 1080),
         width_physical_mm: initial_prefs.width_physical_mm.clamp(120, 420),
         disable_audio_output: vehicle.audio_mode() == AudioMode::NativeCarBluetoothOnly,
         ..Default::default()

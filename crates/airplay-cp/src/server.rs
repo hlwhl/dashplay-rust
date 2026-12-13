@@ -351,6 +351,12 @@ async fn dispatch_request(
         },
         _ if path.ends_with("/info") => {
             let cfg = rt.config.lock().await.clone();
+            info!(
+                width = cfg.width_pixels,
+                height = cfg.height_pixels,
+                width_mm = cfg.width_physical_mm,
+                "AirPlay GET /info served"
+            );
             let plist_val = build_info_plist(&cfg);
             let body = encode_bplist(&plist_val);
             build_rtsp_response(req, 200, Some(CT_PLIST), &body)

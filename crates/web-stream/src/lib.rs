@@ -44,6 +44,11 @@ pub struct UiPrefs {
     pub width_physical_mm: u32,
     #[serde(default)]
     pub last_paired_mac: Option<String>,
+    /// Last browser viewport stream resolution (persisted so manual connects match Tesla aspect ratio).
+    #[serde(default)]
+    pub last_stream_width: Option<u32>,
+    #[serde(default)]
+    pub last_stream_height: Option<u32>,
 }
 
 fn default_auto_reconnect() -> bool {
@@ -60,6 +65,8 @@ impl Default for UiPrefs {
             auto_reconnect: true,
             width_physical_mm: 240,
             last_paired_mac: None,
+            last_stream_width: None,
+            last_stream_height: None,
         }
     }
 }
@@ -524,11 +531,6 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
             .send(AirPlayControlCommand::ForceKeyframe);
     }
     info!("browser WebSocket client connected");
-    if !state.airplay_connected.load(Ordering::Relaxed) {
-        if let Some(tx) = &state.browser_opened_tx {
-            let _ = tx.try_send(());
-        }
-    }
 
     let (mut ws_tx, mut ws_rx) = socket.split();
 
@@ -624,20 +626,43 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
         }
     });
 
+    let mut invited_for_socket = false;
     while let Some(Ok(msg)) = ws_rx.next().await {
         if let Message::Text(text) = msg {
             match serde_json::from_str::<ClientMessage>(&text) {
                 Ok(ClientMessage::Viewport(vp)) => {
                     let (mut w, mut h) = vp.stream_dimensions();
-                    // Fit within 1920x1080 while strictly preserving the browser's exact aspect ratio (even dims)
+                    // Fit within 1920x1080 while strictly preserving the browser's exact aspect ratio (8px aligned for H.264)
                     let scale = (1920.0f32 / w as f32).min(1080.0f32 / h as f32).min(1.0);
-                    w = (((w as f32 * scale).round() as u32) & !1).max(800);
-                    h = (((h as f32 * scale).round() as u32) & !1).max(480);
-                    debug!(?vp, stream_w = w, stream_h = h, "received browser viewport update");
+                    w = (((w as f32 * scale).round() as u32) & !7).max(640);
+                    h = (((h as f32 * scale).round() as u32) & !7).max(480);
+                    info!(?vp, stream_w = w, stream_h = h, "received browser viewport update");
                     *state.last_viewport.lock().unwrap() = Some(vp);
+                    {
+                        let mut p = state.prefs.lock().unwrap();
+                        if p.last_stream_width != Some(w) || p.last_stream_height != Some(h) {
+                            p.last_stream_width = Some(w);
+                            p.last_stream_height = Some(h);
+                            p.save(&state.state_dir.join("ui_prefs.json"));
+                        }
+                    }
                     let _ = state
                         .airplay_cmd_tx
                         .send(AirPlayControlCommand::UpdateDisplaySize { width: w, height: h });
+
+                    // Only trigger page-gated auto-invite AFTER we have applied the browser's real
+                    // viewport aspect ratio so iPhone /info never defaults to 1280x720 (16:9)!
+                    if !invited_for_socket {
+                        invited_for_socket = true;
+                        if !state.airplay_connected.load(Ordering::Relaxed) {
+                            if let Some(tx) = state.browser_opened_tx.clone() {
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                                    let _ = tx.try_send(());
+                                });
+                            }
+                        }
+                    }
                 }
                 Ok(ClientMessage::Touch(ev)) => {
                     let _ = state.airplay_cmd_tx.send(AirPlayControlCommand::Touch(ev));
