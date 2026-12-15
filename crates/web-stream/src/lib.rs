@@ -14,9 +14,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Json};
 use axum::routing::{get, post};
 use axum::Router;
-use core_traits::{
-    BoardHal, MfiProvider, SystemStatus, ThermalStatus, VehicleProfile, ViewportSize,
-};
+use core_traits::{BoardHal, MfiProvider, SystemStatus, VehicleProfile, ViewportSize};
 use futures_util::{SinkExt, StreamExt};
 use iap2_bt::bluez::{self, BluetoothAdapterStatus};
 use iap2_bt::wireless::WirelessCarPlayInfo;
@@ -103,7 +101,6 @@ pub struct GatewayState {
     pub airplay_connected: Arc<AtomicBool>,
     pub browser_opened_tx: Option<mpsc::Sender<()>>,
     pub session: Mutex<SessionCoordinator>,
-    pub last_thermal: Mutex<ThermalStatus>,
     pub last_viewport: Mutex<Option<ViewportSize>>,
     pub last_codec_config: Mutex<Option<(VideoCodec, bytes::Bytes)>>,
     pub last_keyframe: Mutex<Option<airplay_cp::video::EncodedVideoFrame>>,
@@ -252,8 +249,6 @@ async fn serve_status(State(state): State<Arc<GatewayState>>) -> Json<SystemStat
         let coord = state.session.lock().unwrap();
         (coord.state().as_str().to_string(), coord.active_clients())
     };
-    let thermal = *state.last_thermal.lock().unwrap();
-
     Json(SystemStatus {
         version: state.version.clone(),
         vehicle_profile: state.vehicle.id().to_string(),
@@ -262,7 +257,6 @@ async fn serve_status(State(state): State<Arc<GatewayState>>) -> Json<SystemStat
         mfi_ready: state.mfi.is_ready(),
         session_state,
         active_clients,
-        thermal,
         fullscreen: state.vehicle.fullscreen_strategy(),
     })
 }

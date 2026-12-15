@@ -9,7 +9,7 @@ use anyhow::Result;
 use board_hal::f50_bluetooth::{setup_private_bluez, start_f50_bluetooth};
 use board_hal::{DevHostBoard, ZteF50Board, F50_BLUEZ_ROOT};
 use clap::Parser;
-use core_traits::{AudioMode, BoardHal, MfiProvider, ThermalAction, ThermalStatus, VehicleProfile};
+use core_traits::{AudioMode, BoardHal, MfiProvider, VehicleProfile};
 use iap2_bt::bluez;
 use iap2_bt::wireless::WirelessCarPlayInfo;
 use mfi_auth::{OfflineFileMfi, UnconfiguredMfi};
@@ -112,8 +112,6 @@ struct TeslaSection {
 #[derive(Debug, Deserialize)]
 struct BoardSection {
     kind: Option<String>,
-    thermal_warn_c: Option<f32>,
-    thermal_throttle_c: Option<f32>,
     manage_f50_bluetooth: Option<bool>,
 }
 
@@ -256,19 +254,7 @@ async fn main() -> Result<()> {
         .unwrap_or(board_kind == "zte_f50");
 
     let board: Arc<dyn BoardHal> = match board_kind.as_str() {
-        "zte_f50" => {
-            let warn_c = file_cfg
-                .board
-                .as_ref()
-                .and_then(|b| b.thermal_warn_c)
-                .unwrap_or(75.0);
-            let throttle_c = file_cfg
-                .board
-                .as_ref()
-                .and_then(|b| b.thermal_throttle_c)
-                .unwrap_or(82.0);
-            Arc::new(ZteF50Board::new(warn_c, throttle_c))
-        }
+        "zte_f50" => Arc::new(ZteF50Board),
         _ => Arc::new(DevHostBoard),
     };
 
@@ -498,10 +484,6 @@ async fn main() -> Result<()> {
         session: Mutex::new(SessionCoordinator::new(Duration::from_secs(
             session_hold_secs,
         ))),
-        last_thermal: Mutex::new(ThermalStatus {
-            temp_c: None,
-            action: ThermalAction::Normal,
-        }),
         last_viewport: Mutex::new(None),
         last_codec_config: Mutex::new(None),
         last_keyframe: Mutex::new(None),
@@ -730,8 +712,6 @@ async fn main() -> Result<()> {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         loop {
             interval.tick().await;
-            let thermal = sup_state.board.read_thermal().await;
-            *sup_state.last_thermal.lock().unwrap() = thermal;
 
             let expired = {
                 let mut coord = sup_state.session.lock().unwrap();

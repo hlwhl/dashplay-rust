@@ -35,7 +35,7 @@ Measured live on a **ZTE F50 (Unisoc T760 / OpenWrt 25.12 / vendor Linux 5.4 ker
 | **Resident Memory (`VmRSS`)** | ~200–380 MB (JVM heap + GC) | **~4 MB** |
 | **Cold Boot to Ready** | ~15–40 s | **~2–4 s** (incl. Marlin3 Bluetooth bringup & `hci0` power-on) |
 | **Wireless CarPlay Stack** | Kotlin/JVM + Python `bt-bridge` | **100% Pure Rust** (SRP-6a, HAP, MFiSAP, ChaCha20, iAP2, BlueZ D-Bus, mDNS, ACME TLS) |
-| **Idle CPU & Thermals** | Continuous GC & polling | Zero-polling event-driven design + Unisoc T760 `apcpu*` thermal guard (75°C / 82°C) |
+| **Idle CPU** | Continuous GC & polling | Zero-polling event-driven design |
 
 ---
 
@@ -84,13 +84,13 @@ dashplay-rust/
 ├── crates/
 │   ├── core-traits/       # 5 extensibility traits (VehicleProfile, BoardHal, MfiProvider, AudioSink, Transport)
 │   ├── vehicle-profiles/  # TeslaProfile (fullscreen redirect chains, SessionHold) & GenericBrowserProfile
-│   ├── board-hal/         # ZteF50Board (native Marlin3 BT bringup + T760 apcpu thermal monitor) & DevHostBoard
+│   ├── board-hal/         # ZteF50Board (native Marlin3 BT bringup) & DevHostBoard
 │   ├── mfi-auth/          # Offline P-256 ECDSA (MFi v3) & RSA (MFi v2) signer (no keys bundled)
 │   ├── airplay-cp/        # SRP-6a, PairSetup/Verify, MFiSAP, RTSP, ScreenStream, 2-finger HID, NTP, mDNS, Video PlaybackV2
 │   ├── iap2-bt/           # iAP2 Link/CSM, wireless Wi-Fi handoff, BlueZ D-Bus Agent1 & connect signal watcher
 │   ├── acme-dns/          # Pure-Rust RFC 8555 Let's Encrypt DNS-01 client for DuckDNS + OpenWrt dnsmasq mapping
 │   └── web-stream/        # Axum HTTP/HTTPS/WSS gateway, HotReloadTls, HLS/MP4 proxy, embedded WebCodecs UI
-├── bin/dashplay-rust/     # CLI, TOML config loader, event-driven auto-invite & thermal supervisor
+├── bin/dashplay-rust/     # CLI, TOML config loader, event-driven auto-invite & session supervisor
 ├── packaging/openwrt/     # OpenWrt procd init script & non-invasive Tesla VIP/Wi-Fi helper
 └── scripts/               # Zig ARM64 musl cross-compilation wrappers
 ```

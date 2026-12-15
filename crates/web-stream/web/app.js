@@ -441,9 +441,8 @@
       const res = await fetch("/status.json", { cache: "no-store" });
       const s = await res.json();
       const mfiText = s.mfi_ready ? "MFi 就绪" : "缺少 MFi 认证文件 (identity.pk8 / certificate.p7b)";
-      const tempText = s.thermal && s.thermal.temp_c != null ? `${s.thermal.temp_c.toFixed(1)}°C` : "N/A";
       overlayMeta.textContent =
-        `v${s.version} | profile=${s.vehicle_profile} | board=${s.board_id} | ${mfiText} | state=${s.session_state} | CPU=${tempText}`;
+        `v${s.version} | profile=${s.vehicle_profile} | board=${s.board_id} | ${mfiText} | state=${s.session_state}`;
     } catch (_) {
       overlayMeta.textContent = "无法读取 /status.json";
     }

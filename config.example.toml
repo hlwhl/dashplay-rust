@@ -24,9 +24,6 @@ custom_fullscreen_template = ""
 [board]
 # 可选: "zte_f50" | "dev"
 kind = "zte_f50"
-# F50 芯片温度保护阈值（摄氏度）
-thermal_warn_c = 75.0
-thermal_throttle_c = 82.0
 
 [mfi]
 # 用户自备的离线认证文件目录（绝不随仓库分发）

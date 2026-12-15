@@ -101,23 +101,6 @@ pub trait VehicleProfile: Send + Sync {
     }
 }
 
-/// Thermal telemetry and throttling recommendation from the hardware board.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct ThermalStatus {
-    pub temp_c: Option<f32>,
-    pub action: ThermalAction,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThermalAction {
-    Normal,
-    /// Mildly hot: drop target FPS (e.g. 60 -> 30) to reduce SoC load.
-    ThrottleFps { target_fps: u8 },
-    /// Critically hot: warn driver and pause non-essential work.
-    CriticalWarn,
-}
-
 /// Bluetooth backend integration parameters for a specific board/kernel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BluetoothBackendConfig {
@@ -130,12 +113,10 @@ pub struct BluetoothBackendConfig {
 }
 
 /// Hardware Abstraction Layer (HAL) for ZTE F50, generic OpenWrt routers, N1/OneCloud, or dev PCs.
-#[async_trait]
 pub trait BoardHal: Send + Sync {
     fn board_id(&self) -> &'static str;
     fn supports_usb_host(&self) -> bool;
     fn bluetooth_config(&self) -> BluetoothBackendConfig;
-    async fn read_thermal(&self) -> ThermalStatus;
 }
 
 /// Errors returned by MFi accessory authentication providers.
@@ -202,6 +183,5 @@ pub struct SystemStatus {
     pub mfi_ready: bool,
     pub session_state: String,
     pub active_clients: usize,
-    pub thermal: ThermalStatus,
     pub fullscreen: FullscreenStrategy,
 }
